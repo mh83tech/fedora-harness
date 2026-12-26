@@ -1,0 +1,904 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use async_channel::{Receiver, Sender};
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::config::{AppConfig, ExecutionBackend};
+use crate::events::{
+    ChatMessage, HarnessEvent, MessageRole, RepoSummary, TaskSummary, ToolCallOutcome,
+    ToolCallRecord, ToolCallRequest, UiCommand,
+};
+use crate::llm::{provider_from_config, system_prompt, LlmMessage, LlmRequest, LlmStreamEvent};
+use crate::storage::Storage;
+use crate::tools::approval::{ApprovalGate, GateDecision};
+use crate::tools::{summarize_tool_call, tool_definitions, ToolExecutor};
+use crate::worktree::GitWorktreeManager;
+
+pub type UiCommandSender = Sender<UiCommand>;
+pub type HarnessEventReceiver = Receiver<HarnessEvent>;
+
+struct SharedState {
+    config: AppConfig,
+    storage: Storage,
+    worktrees: GitWorktreeManager,
+    gate: ApprovalGate,
+    pending_waiters: HashMap<String, oneshot::Sender<bool>>,
+    persist_config: bool,
+}
+
+/// Headless Tokio runtime controller for Fedora Harness.
+///
+/// The GTK4 UI communicates exclusively via `UiCommandSender` and
+/// `HarnessEventReceiver` — zero blocking I/O runs on the GTK main thread.
+pub struct HarnessRuntime;
+
+impl HarnessRuntime {
+    pub fn spawn() -> (UiCommandSender, HarnessEventReceiver) {
+        let config = AppConfig::load_default();
+        let storage = Storage::open_default().unwrap_or_else(|e| {
+            tracing::warn!("falling back to in-memory SQLite storage: {e}");
+            Storage::open_in_memory().expect("in-memory SQLite must succeed")
+        });
+        let worktrees = GitWorktreeManager::default_xdg();
+        Self::spawn_with(config, storage, worktrees, true)
+    }
+
+    pub fn spawn_with(
+        config: AppConfig,
+        storage: Storage,
+        worktrees: GitWorktreeManager,
+        persist_config: bool,
+    ) -> (UiCommandSender, HarnessEventReceiver) {
+        let (cmd_tx, cmd_rx) = async_channel::unbounded::<UiCommand>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<HarnessEvent>();
+
+        let initial_mode = config.default_approval_mode;
+        let state = Arc::new(Mutex::new(SharedState {
+            config,
+            storage,
+            worktrees,
+            gate: ApprovalGate::new(initial_mode),
+            pending_waiters: HashMap::new(),
+            persist_config,
+        }));
+
+        std::thread::Builder::new()
+            .name("harness-tokio".to_string())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to build Tokio runtime");
+                rt.block_on(run_loop(state, cmd_rx, ev_tx));
+            })
+            .expect("failed to spawn harness-tokio thread");
+
+        (cmd_tx, ev_rx)
+    }
+}
+
+async fn run_loop(
+    state: Arc<Mutex<SharedState>>,
+    cmd_rx: Receiver<UiCommand>,
+    ev_tx: Sender<HarnessEvent>,
+) {
+    while let Ok(cmd) = cmd_rx.recv().await {
+        match cmd {
+            UiCommand::LoadInitialState => {
+                emit_snapshot(&state, &ev_tx).await;
+            }
+            UiCommand::OpenRepo { path } => {
+                handle_open_repo(&state, path, &ev_tx).await;
+            }
+            UiCommand::CreateTask {
+                repo_id,
+                title,
+                base_ref,
+            } => {
+                handle_create_task(&state, repo_id, title, base_ref, &ev_tx).await;
+            }
+            UiCommand::SelectTask { task_id } => {
+                handle_select_task(&state, &task_id, &ev_tx).await;
+            }
+            UiCommand::RemoveTaskWorktree { task_id } => {
+                handle_remove_task(&state, &task_id, &ev_tx).await;
+            }
+            UiCommand::SetApprovalMode { mode } => {
+                if let Ok(mut s) = state.lock() {
+                    s.gate.set_mode(mode);
+                    s.config.default_approval_mode = mode;
+                    if s.persist_config {
+                        let _ = s.config.save_default();
+                    }
+                }
+            }
+            UiCommand::UpdateConfig { config } => {
+                let save_err = if let Ok(mut s) = state.lock() {
+                    s.gate.set_mode(config.default_approval_mode);
+                    s.config = config.clone();
+                    if s.persist_config {
+                        s.config.save_default().err().map(|e| e.to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(msg) = save_err {
+                    send_error(&ev_tx, "config", msg).await;
+                }
+                emit_snapshot(&state, &ev_tx).await;
+            }
+            UiCommand::SetRepoBackend { repo_id, backend } => {
+                let err = state
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.storage.update_repo_backend(&repo_id, &backend).err())
+                    .map(|e| e.to_string());
+                if let Some(msg) = err {
+                    send_error(&ev_tx, "repo_backend", msg).await;
+                }
+                emit_snapshot(&state, &ev_tx).await;
+            }
+            UiCommand::RefreshDiff { task_id } => {
+                emit_diff(&state, &task_id, &ev_tx).await;
+            }
+            UiCommand::ResolveToolCall { call_id, approved } => {
+                handle_resolve_tool_call(&state, &call_id, approved, &ev_tx).await;
+            }
+            UiCommand::SendPrompt {
+                task_id,
+                content,
+                api_key,
+            } => {
+                let st = Arc::clone(&state);
+                let tx = ev_tx.clone();
+                tokio::spawn(async move {
+                    run_agent_turn(st, task_id, content, api_key, tx).await;
+                });
+            }
+        }
+    }
+}
+
+async fn emit_snapshot(state: &Arc<Mutex<SharedState>>, ev_tx: &Sender<HarnessEvent>) {
+    let snap = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let repos = s.storage.list_repos().unwrap_or_default();
+        let tasks = s.storage.list_tasks().unwrap_or_default();
+        HarnessEvent::StateSnapshot {
+            config: s.config.clone(),
+            approval_mode: s.gate.mode(),
+            repos,
+            tasks,
+        }
+    };
+    let _ = ev_tx.send(snap).await;
+}
+
+async fn handle_open_repo(
+    state: &Arc<Mutex<SharedState>>,
+    path: PathBuf,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let root = match GitWorktreeManager::ensure_git_repo(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            send_error(ev_tx, "open_repo", e.to_string()).await;
+            return;
+        }
+    };
+
+    let name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repository")
+        .to_string();
+
+    let repo = RepoSummary {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        root_path: root,
+        backend: ExecutionBackend::Host,
+    };
+
+    let saved = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        s.storage.upsert_repo(&repo)
+    };
+
+    match saved {
+        Ok(r) => {
+            // Auto-create an initial worktree task if this repo has no tasks yet.
+            let has_tasks = state
+                .lock()
+                .ok()
+                .and_then(|s| s.storage.list_tasks().ok())
+                .map(|tasks| tasks.iter().any(|t| t.repo_id == r.id))
+                .unwrap_or(true);
+
+            emit_snapshot(state, ev_tx).await;
+            if !has_tasks {
+                handle_create_task(state, r.id, "Initial task".to_string(), None, ev_tx).await;
+            }
+        }
+        Err(e) => send_error(ev_tx, "open_repo", e.to_string()).await,
+    }
+}
+
+async fn handle_create_task(
+    state: &Arc<Mutex<SharedState>>,
+    repo_id: String,
+    title: String,
+    base_ref: Option<String>,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let (repo, mgr) = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(repo) = s.storage.get_repo(&repo_id).ok().flatten() else {
+            drop(s);
+            send_error(ev_tx, "create_task", "Repository not found").await;
+            return;
+        };
+        (repo, s.worktrees.clone())
+    };
+
+    let clean_title = if title.trim().is_empty() {
+        "New coding task".to_string()
+    } else {
+        title.trim().to_string()
+    };
+
+    let wt = match mgr.add_worktree(&repo.root_path, &repo.id, &clean_title, base_ref.as_deref()) {
+        Ok(info) => info,
+        Err(e) => {
+            send_error(ev_tx, "worktree", e.to_string()).await;
+            return;
+        }
+    };
+
+    let task = TaskSummary {
+        id: uuid::Uuid::new_v4().to_string(),
+        repo_id: repo.id,
+        title: clean_title,
+        branch_name: wt.branch_name,
+        worktree_path: wt.worktree_path,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+
+    let insert_res = state
+        .lock()
+        .ok()
+        .map(|s| s.storage.insert_task(&task))
+        .unwrap_or(Ok(()));
+
+    if let Err(e) = insert_res {
+        send_error(ev_tx, "create_task", e.to_string()).await;
+        return;
+    }
+
+    let _ = ev_tx.send(HarnessEvent::WorktreeReady { task: task.clone() }).await;
+    emit_snapshot(state, ev_tx).await;
+    handle_select_task(state, &task.id, ev_tx).await;
+}
+
+async fn handle_select_task(
+    state: &Arc<Mutex<SharedState>>,
+    task_id: &str,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let loaded = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(task) = s.storage.get_task(task_id).ok().flatten() else {
+            return;
+        };
+        let backend = s
+            .storage
+            .get_repo(&task.repo_id)
+            .ok()
+            .flatten()
+            .map(|r| r.backend)
+            .unwrap_or_default();
+        let messages = s.storage.list_messages(task_id).unwrap_or_default();
+        let tool_calls = s.storage.list_tool_calls(task_id).unwrap_or_default();
+        let diff = if task.worktree_path.exists() {
+            s.worktrees
+                .diff_unified(&task.worktree_path)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Some(HarnessEvent::ThreadLoaded {
+            task,
+            backend,
+            messages,
+            tool_calls,
+            diff,
+        })
+    };
+
+    if let Some(ev) = loaded {
+        let _ = ev_tx.send(ev).await;
+    }
+}
+
+async fn handle_remove_task(
+    state: &Arc<Mutex<SharedState>>,
+    task_id: &str,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let info = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let task = s.storage.get_task(task_id).ok().flatten();
+        let repo = task
+            .as_ref()
+            .and_then(|t| s.storage.get_repo(&t.repo_id).ok().flatten());
+        (task, repo, s.worktrees.clone())
+    };
+
+    if let (Some(task), Some(repo), mgr) = info {
+        if task.worktree_path.exists() {
+            if let Err(e) = mgr.remove_worktree(&repo.root_path, &task.worktree_path, true) {
+                send_error(ev_tx, "remove_worktree", e.to_string()).await;
+            }
+        }
+        if let Ok(s) = state.lock() {
+            let _ = s.storage.delete_task(&task.id);
+        }
+    }
+    emit_snapshot(state, ev_tx).await;
+}
+
+async fn handle_resolve_tool_call(
+    state: &Arc<Mutex<SharedState>>,
+    call_id: &str,
+    approved: bool,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let (result, waiter) = {
+        let mut s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let res = s.gate.resolve(call_id, approved);
+        let waiter = s.pending_waiters.remove(call_id);
+        (res, waiter)
+    };
+
+    match result {
+        Ok(_) => {
+            if let Some(tx) = waiter {
+                let _ = tx.send(approved);
+            }
+        }
+        Err(e) => {
+            send_error(ev_tx, "approval", e.to_string()).await;
+        }
+    }
+}
+
+async fn emit_diff(state: &Arc<Mutex<SharedState>>, task_id: &str, ev_tx: &Sender<HarnessEvent>) {
+    let diff = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(task) = s.storage.get_task(task_id).ok().flatten() else {
+            return;
+        };
+        if !task.worktree_path.exists() {
+            return;
+        }
+        s.worktrees
+            .diff_unified(&task.worktree_path)
+            .unwrap_or_default()
+    };
+
+    let _ = ev_tx
+        .send(HarnessEvent::DiffUpdated {
+            task_id: task_id.to_string(),
+            unified_diff: diff,
+        })
+        .await;
+}
+
+async fn run_agent_turn(
+    state: Arc<Mutex<SharedState>>,
+    task_id: String,
+    user_content: String,
+    api_key: Option<String>,
+    ev_tx: Sender<HarnessEvent>,
+) {
+    let setup = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(task) = s.storage.get_task(&task_id).ok().flatten() else {
+            return send_error_detached(&ev_tx, "agent", "Select a task before sending a prompt");
+        };
+        let backend = s
+            .storage
+            .get_repo(&task.repo_id)
+            .ok()
+            .flatten()
+            .map(|r| r.backend)
+            .unwrap_or_default();
+
+        let user_msg = ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            task_id: task_id.clone(),
+            role: MessageRole::User,
+            content: user_content.clone(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let _ = s.storage.upsert_message(&user_msg);
+        let history = s.storage.list_messages(&task_id).unwrap_or_default();
+        (s.config.clone(), task, backend, history)
+    };
+    let (config, task, backend, history) = setup;
+
+    let provider = match provider_from_config(&config, api_key) {
+        Ok(p) => p,
+        Err(e) => {
+            send_error(&ev_tx, "provider", e.to_string()).await;
+            let _ = ev_tx
+                .send(HarnessEvent::TaskCompleted { task_id })
+                .await;
+            return;
+        }
+    };
+
+    let mut llm_messages = vec![LlmMessage {
+        role: "system".to_string(),
+        content: Some(system_prompt(&task.worktree_path)),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    for msg in history {
+        let role = match msg.role {
+            MessageRole::User => "user",
+            MessageRole::Assistant => "assistant",
+            MessageRole::System => "system",
+            MessageRole::Tool => continue,
+        };
+        llm_messages.push(LlmMessage {
+            role: role.to_string(),
+            content: Some(msg.content),
+            tool_call_id: None,
+            tool_calls: None,
+        });
+    }
+
+    let max_rounds = 4usize;
+    for _round in 0..max_rounds {
+        let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
+        let req = LlmRequest {
+            model: config.model.clone(),
+            messages: llm_messages.clone(),
+            tools: tool_definitions(),
+            worktree_path: task.worktree_path.clone(),
+        };
+
+        let assistant_msg_id = uuid::Uuid::new_v4().to_string();
+        let mut assistant_text = String::new();
+        let mut requested_tools = Vec::new();
+
+        let prov_ref = provider.as_ref();
+        let stream_fut = prov_ref.stream_chat(req, stream_tx);
+        tokio::pin!(stream_fut);
+
+        let mut stream_done = false;
+        let mut stream_err: Option<String> = None;
+
+        loop {
+            tokio::select! {
+                res = &mut stream_fut, if !stream_done => {
+                    stream_done = true;
+                    if let Err(e) = res {
+                        stream_err = Some(e.to_string());
+                    }
+                }
+                maybe_ev = stream_rx.recv() => {
+                    match maybe_ev {
+                        Some(LlmStreamEvent::TextDelta(delta)) => {
+                            assistant_text.push_str(&delta);
+                            let _ = ev_tx.send(HarnessEvent::TextDelta {
+                                task_id: task_id.clone(),
+                                message_id: assistant_msg_id.clone(),
+                                delta,
+                            }).await;
+                        }
+                        Some(LlmStreamEvent::ToolCall(tc)) => {
+                            requested_tools.push(tc);
+                        }
+                        Some(LlmStreamEvent::Done) | None => {
+                            if stream_done {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if stream_done && stream_rx.is_empty() {
+                break;
+            }
+        }
+
+        if let Some(err) = stream_err {
+            send_error(&ev_tx, "llm_stream", err).await;
+            break;
+        }
+
+        if !assistant_text.is_empty() {
+            if let Ok(s) = state.lock() {
+                let _ = s.storage.upsert_message(&ChatMessage {
+                    id: assistant_msg_id,
+                    task_id: task_id.clone(),
+                    role: MessageRole::Assistant,
+                    content: assistant_text.clone(),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                });
+            }
+        }
+
+        if requested_tools.is_empty() {
+            break;
+        }
+
+        llm_messages.push(LlmMessage {
+            role: "assistant".to_string(),
+            content: if assistant_text.is_empty() {
+                None
+            } else {
+                Some(assistant_text)
+            },
+            tool_call_id: None,
+            tool_calls: Some(requested_tools.clone()),
+        });
+
+        for tc in requested_tools {
+            let parsed_args: Value =
+                serde_json::from_str(&tc.function.arguments).unwrap_or_else(|_| Value::Object(Default::default()));
+            let preview_diff =
+                ToolExecutor::preview_diff(&task.worktree_path, &tc.function.name, &parsed_args);
+            let summary = summarize_tool_call(&tc.function.name, &parsed_args);
+
+            let tool_req = ToolCallRequest {
+                call_id: tc.id.clone(),
+                task_id: task_id.clone(),
+                tool_name: tc.function.name.clone(),
+                arguments: parsed_args.clone(),
+                summary: summary.clone(),
+                preview_diff: preview_diff.clone(),
+            };
+
+            let (decision, waiter_rx) = {
+                let mut s = match state.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                let decision = s.gate.evaluate(tool_req.clone());
+                let status = match decision {
+                    GateDecision::Approved => "approved",
+                    GateDecision::NeedsApproval => "pending",
+                    GateDecision::Denied(_) => "denied",
+                };
+                let _ = s.storage.insert_tool_call(&ToolCallRecord {
+                    call_id: tc.id.clone(),
+                    task_id: task_id.clone(),
+                    tool_name: tc.function.name.clone(),
+                    arguments_json: serde_json::to_string(&parsed_args).unwrap_or_default(),
+                    summary,
+                    status: status.to_string(),
+                    output: None,
+                    preview_diff: preview_diff.clone(),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                });
+
+                let waiter = if matches!(decision, GateDecision::NeedsApproval) {
+                    let (wtx, wrx) = oneshot::channel();
+                    s.pending_waiters.insert(tc.id.clone(), wtx);
+                    Some(wrx)
+                } else {
+                    None
+                };
+                (decision, waiter)
+            };
+
+            let approved = match decision {
+                GateDecision::Approved => true,
+                GateDecision::Denied(reason) => {
+                    let outcome = ToolCallOutcome {
+                        call_id: tc.id.clone(),
+                        task_id: task_id.clone(),
+                        tool_name: tc.function.name.clone(),
+                        approved: false,
+                        success: false,
+                        output: reason.clone(),
+                    };
+                    if let Ok(s) = state.lock() {
+                        let _ = s
+                            .storage
+                            .update_tool_call_status(&tc.id, "denied", Some(&reason));
+                    }
+                    let _ = ev_tx
+                        .send(HarnessEvent::ToolCallRequested { request: tool_req })
+                        .await;
+                    let _ = ev_tx
+                        .send(HarnessEvent::ToolCallResult { outcome })
+                        .await;
+                    llm_messages.push(LlmMessage {
+                        role: "tool".to_string(),
+                        content: Some(reason),
+                        tool_call_id: Some(tc.id),
+                        tool_calls: None,
+                    });
+                    continue;
+                }
+                GateDecision::NeedsApproval => {
+                    let _ = ev_tx
+                        .send(HarnessEvent::ToolCallRequested { request: tool_req })
+                        .await;
+                    if let Some(diff_preview) = preview_diff {
+                        let _ = ev_tx
+                            .send(HarnessEvent::DiffUpdated {
+                                task_id: task_id.clone(),
+                                unified_diff: diff_preview,
+                            })
+                            .await;
+                    }
+                    match waiter_rx {
+                        Some(rx) => rx.await.unwrap_or(false),
+                        None => false,
+                    }
+                }
+            };
+
+            if !approved {
+                let msg = "User rejected this tool call.".to_string();
+                if let Ok(s) = state.lock() {
+                    let _ = s
+                        .storage
+                        .update_tool_call_status(&tc.id, "rejected", Some(&msg));
+                }
+                let _ = ev_tx
+                    .send(HarnessEvent::ToolCallResult {
+                        outcome: ToolCallOutcome {
+                            call_id: tc.id.clone(),
+                            task_id: task_id.clone(),
+                            tool_name: tc.function.name.clone(),
+                            approved: false,
+                            success: false,
+                            output: msg.clone(),
+                        },
+                    })
+                    .await;
+                emit_diff(&state, &task_id, &ev_tx).await;
+                llm_messages.push(LlmMessage {
+                    role: "tool".to_string(),
+                    content: Some(msg),
+                    tool_call_id: Some(tc.id),
+                    tool_calls: None,
+                });
+                continue;
+            }
+
+            let exec_res = ToolExecutor::execute(
+                &task.worktree_path,
+                &backend,
+                &tc.function.name,
+                &parsed_args,
+            )
+            .await;
+
+            let (success, output) = match exec_res {
+                Ok(out) => (true, out),
+                Err(err) => (false, err),
+            };
+            let status_label = if success { "completed" } else { "failed" };
+            if let Ok(s) = state.lock() {
+                let _ = s
+                    .storage
+                    .update_tool_call_status(&tc.id, status_label, Some(&output));
+            }
+
+            let _ = ev_tx
+                .send(HarnessEvent::ToolCallResult {
+                    outcome: ToolCallOutcome {
+                        call_id: tc.id.clone(),
+                        task_id: task_id.clone(),
+                        tool_name: tc.function.name.clone(),
+                        approved: true,
+                        success,
+                        output: output.clone(),
+                    },
+                })
+                .await;
+
+            if tc.function.name == "apply_patch" || tc.function.name == "run_command" {
+                emit_diff(&state, &task_id, &ev_tx).await;
+            }
+
+            llm_messages.push(LlmMessage {
+                role: "tool".to_string(),
+                content: Some(output),
+                tool_call_id: Some(tc.id),
+                tool_calls: None,
+            });
+        }
+    }
+
+    let _ = ev_tx.send(HarnessEvent::TaskCompleted { task_id }).await;
+}
+
+async fn send_error(ev_tx: &Sender<HarnessEvent>, context: &str, message: impl Into<String>) {
+    let _ = ev_tx
+        .send(HarnessEvent::Error {
+            context: context.to_string(),
+            message: message.into(),
+        })
+        .await;
+}
+
+fn send_error_detached(ev_tx: &Sender<HarnessEvent>, context: &str, message: impl Into<String>) {
+    let _ = ev_tx.try_send(HarnessEvent::Error {
+        context: context.to_string(),
+        message: message.into(),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ProviderPreset;
+    use crate::events::ApprovalMode;
+    use std::fs;
+    use std::process::Command;
+
+    fn init_repo(path: &std::path::Path) {
+        Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["init", "-b", "main"])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["config", "user.email", "ci@fedoraproject.org"])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["config", "user.name", "CI"])
+            .output()
+            .unwrap();
+        fs::write(path.join("README.md"), "# Demo\n").unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["add", "."])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["commit", "-m", "init"])
+            .output()
+            .unwrap();
+    }
+
+    async fn run_mock_flow(approve: bool) {
+        let repo_tmp = tempfile::tempdir().unwrap();
+        let wt_tmp = tempfile::tempdir().unwrap();
+        init_repo(repo_tmp.path());
+
+        let mut cfg = AppConfig::default();
+        cfg.provider_preset = ProviderPreset::Mock;
+        cfg.default_approval_mode = ApprovalMode::RequireApproval;
+
+        let store = Storage::open_in_memory().unwrap();
+        let mgr = GitWorktreeManager::new(wt_tmp.path().to_path_buf());
+        let (cmd_tx, ev_rx) = HarnessRuntime::spawn_with(cfg, store, mgr, false);
+
+        cmd_tx
+            .send(UiCommand::OpenRepo {
+                path: repo_tmp.path().to_path_buf(),
+            })
+            .await
+            .unwrap();
+
+        let task = loop {
+            match ev_rx.recv().await.unwrap() {
+                HarnessEvent::WorktreeReady { task } => break task,
+                HarnessEvent::Error { context, message } => {
+                    panic!("unexpected error in {context}: {message}")
+                }
+                _ => {}
+            }
+        };
+
+        cmd_tx
+            .send(UiCommand::SendPrompt {
+                task_id: task.id.clone(),
+                content: "Add task notes".into(),
+                api_key: None,
+            })
+            .await
+            .unwrap();
+
+        let mut saw_delta = false;
+        let mut saw_result = false;
+        let mut saw_diff = false;
+
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), ev_rx.recv())
+                .await
+                .expect("timeout waiting for event")
+                .unwrap()
+            {
+                HarnessEvent::TextDelta { .. } => saw_delta = true,
+                HarnessEvent::ToolCallRequested { request } => {
+                    assert!(request.preview_diff.is_some());
+                    cmd_tx
+                        .send(UiCommand::ResolveToolCall {
+                            call_id: request.call_id,
+                            approved: approve,
+                        })
+                        .await
+                        .unwrap();
+                }
+                HarnessEvent::ToolCallResult { outcome } => {
+                    saw_result = true;
+                    assert_eq!(outcome.approved, approve);
+                    assert_eq!(outcome.success, approve);
+                }
+                HarnessEvent::DiffUpdated { unified_diff, .. } => {
+                    if approve && unified_diff.contains("HARNESS_NOTES.md") {
+                        saw_diff = true;
+                    }
+                }
+                HarnessEvent::TaskCompleted { .. } => break,
+                HarnessEvent::Error { context, message } => {
+                    panic!("unexpected error in {context}: {message}")
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_delta);
+        assert!(saw_result);
+        assert_eq!(task.worktree_path.join("HARNESS_NOTES.md").exists(), approve);
+        // Main checkout must never be modified.
+        assert!(!repo_tmp.path().join("HARNESS_NOTES.md").exists());
+        if approve {
+            assert!(saw_diff);
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_mock_flow_accept_and_reject() {
+        run_mock_flow(true).await;
+        run_mock_flow(false).await;
+    }
+}

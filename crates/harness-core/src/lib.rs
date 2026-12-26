@@ -1,0 +1,16 @@
+pub mod config;
+pub mod events;
+pub mod llm;
+pub mod runtime;
+pub mod storage;
+pub mod tools;
+pub mod worktree;
+
+pub use config::{AppConfig, ExecutionBackend, ProviderPreset};
+pub use events::{
+    ApprovalMode, ChatMessage, HarnessEvent, MessageRole, RepoSummary, TaskSummary,
+    ToolCallOutcome, ToolCallRecord, ToolCallRequest, UiCommand,
+};
+pub use runtime::{HarnessEventReceiver, HarnessRuntime, UiCommandSender};
+pub use storage::Storage;
+pub use worktree::{GitWorktreeManager, WorktreeEntry, WorktreeInfo};
