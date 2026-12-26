@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-fedora-42:
+    name: Build & Publish Fedora 42 Release Assets
+    runs-on: ubuntu-latest
+    container:
+      image: registry.fedoraproject.org/fedora:42
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Fedora build & release dependencies
+        run: |
+          dnf install -y \
+            git gcc pkgconf-pkg-config curl rpm-build gh tar gzip \
+            gtk4-devel libadwaita-devel gtksourceview5-devel \
+            vte291-gtk4-devel libsecret-devel openssl-devel sqlite-devel
+
+      - name: Install Rust stable toolchain via rustup
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable
+          printf '%s\n' "$HOME/.cargo/bin" /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustc" --version
+          "$HOME/.cargo/bin/cargo" --version
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: fedora-42-release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            fedora-42-release-
+
+      - name: Build SRPM
+        run: |
+          mkdir -p dist
+          ./scripts/build-srpm.sh
+          cp ~/rpmbuild/SRPMS/fedora-harness-*.src.rpm dist/
+
+      - name: Build release binary & tarball
+        run: |
+          cargo build --release --locked -p harness-ui
+          PKG_DIR="fedora-harness-${GITHUB_REF_NAME}-x86_64-fc42"
+          mkdir -p "dist/${PKG_DIR}"
+          cp target/release/fedora-harness "dist/${PKG_DIR}/"
+          cp -r data "dist/${PKG_DIR}/"
+          cp LICENSE README.md "dist/${PKG_DIR}/"
+          tar -C dist -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+          rm -rf "dist/${PKG_DIR}"
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 \
+            || gh release create "${GITHUB_REF_NAME}" --title "Fedora Harness ${GITHUB_REF_NAME}" --generate-notes
+          gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
