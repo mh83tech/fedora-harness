@@ -54,7 +54,10 @@ jobs:
 
       - name: Headless GTK4/libadwaita smoke check
         run: |
-          xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 G_DEBUG=fatal-criticals RUST_LOG=info \
-            timeout 5s ./target/debug/fedora-harness; ec=$?
+          set +e
+          xvfb-run -a env GSK_RENDERER=cairo G_DEBUG=fatal-criticals RUST_LOG=info \
+            timeout 5s ./target/debug/fedora-harness
+          ec=$?
+          set -e
           echo "Smoke check exit code: $ec"
           test "$ec" -eq 124
