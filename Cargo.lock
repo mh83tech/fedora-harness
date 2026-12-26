@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "harness-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "harness-ui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-channel",
  "gtk4",

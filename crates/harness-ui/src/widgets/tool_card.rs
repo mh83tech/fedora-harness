@@ -1,6 +1,12 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gtk4::prelude::*;
 use gtk4::{self as gtk, Align, Orientation};
-use harness_core::{ToolCallOutcome, ToolCallRecord, ToolCallRequest, UiCommand, UiCommandSender};
+use harness_core::{
+    parse_unified_diff_hunks, ToolCallOutcome, ToolCallRecord, ToolCallRequest, UiCommand,
+    UiCommandSender,
+};
 
 #[derive(Clone)]
 pub struct ToolCard {
@@ -9,6 +15,7 @@ pub struct ToolCard {
     accept_btn: gtk::Button,
     reject_btn: gtk::Button,
     actions_row: gtk::Box,
+    hunk_checks: Rc<RefCell<Vec<(usize, gtk::CheckButton)>>>,
     output_label: gtk::Label,
     output_expander: gtk::Expander,
 }
@@ -22,6 +29,7 @@ impl ToolCard {
             &req.tool_name,
             &req.summary,
             &args_pretty,
+            req.preview_diff.as_deref(),
             "Pending",
             None,
             true,
@@ -47,6 +55,7 @@ impl ToolCard {
             &rec.tool_name,
             &rec.summary,
             &args_pretty,
+            rec.preview_diff.as_deref(),
             label,
             rec.output.as_deref(),
             is_pending,
@@ -60,6 +69,7 @@ impl ToolCard {
         tool_name: &str,
         summary: &str,
         args_pretty: &str,
+        preview_diff: Option<&str>,
         status_text: &str,
         output_text: Option<&str>,
         show_actions: bool,
@@ -127,6 +137,102 @@ impl ToolCard {
             .build();
         root.append(&args_expander);
 
+        let hunk_checks: Rc<RefCell<Vec<(usize, gtk::CheckButton)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+
+        let reject_btn = gtk::Button::builder()
+            .label("Reject")
+            .css_classes(["destructive-action"])
+            .build();
+        let accept_btn = gtk::Button::builder()
+            .label("Accept")
+            .css_classes(["suggested-action"])
+            .build();
+
+        if show_actions && tool_name == "apply_patch" {
+            if let Some(diff_text) = preview_diff {
+                let hunks = parse_unified_diff_hunks(diff_text);
+                if !hunks.is_empty() {
+                    let total_hunks = hunks.len();
+                    let hunks_box = gtk::Box::builder()
+                        .orientation(Orientation::Vertical)
+                        .spacing(6)
+                        .margin_top(4)
+                        .build();
+
+                    for h in &hunks {
+                        let item = gtk::Box::builder()
+                            .orientation(Orientation::Vertical)
+                            .spacing(2)
+                            .css_classes(["hunk-preview"])
+                            .build();
+                        let check_label = format!(
+                            "{}  {}  (+{} -{})",
+                            h.file_path, h.header, h.additions, h.deletions
+                        );
+                        let check = gtk::CheckButton::builder()
+                            .label(check_label)
+                            .active(true)
+                            .css_classes(["caption", "monospace"])
+                            .build();
+                        let preview_lines: Vec<&str> = h.body.lines().take(10).collect();
+                        let mut preview_str = preview_lines.join("\n");
+                        if h.body.lines().count() > 10 {
+                            preview_str.push_str("\n…");
+                        }
+                        let preview_lbl = gtk::Label::builder()
+                            .label(preview_str)
+                            .xalign(0.0)
+                            .selectable(true)
+                            .wrap(true)
+                            .css_classes(["monospace", "caption", "dim-label"])
+                            .margin_start(22)
+                            .build();
+                        item.append(&check);
+                        item.append(&preview_lbl);
+                        hunks_box.append(&item);
+                        hunk_checks.borrow_mut().push((h.index, check));
+                    }
+
+                    // Update Accept button label and sensitivity whenever any hunk checkbox toggles.
+                    let checks_ref = Rc::clone(&hunk_checks);
+                    let accept_ref = accept_btn.clone();
+                    let update_accept_label = Rc::new(move || {
+                        let list = checks_ref.borrow();
+                        let checked = list.iter().filter(|(_, cb)| cb.is_active()).count();
+                        if checked == total_hunks {
+                            accept_ref.set_label(if total_hunks > 1 {
+                                "Accept All"
+                            } else {
+                                "Accept"
+                            });
+                            accept_ref.set_sensitive(true);
+                        } else if checked == 0 {
+                            accept_ref.set_label(&format!("Accept (0/{total_hunks})"));
+                            accept_ref.set_sensitive(false);
+                        } else {
+                            accept_ref.set_label(&format!("Accept ({checked}/{total_hunks})"));
+                            accept_ref.set_sensitive(true);
+                        }
+                    });
+                    if total_hunks > 1 {
+                        accept_btn.set_label("Accept All");
+                    }
+                    for (_, cb) in hunk_checks.borrow().iter() {
+                        let updater = Rc::clone(&update_accept_label);
+                        cb.connect_toggled(move |_| updater());
+                    }
+
+                    let expander = gtk::Expander::builder()
+                        .label(format!("Patch Hunks ({total_hunks})"))
+                        .expanded(total_hunks > 1)
+                        .child(&hunks_box)
+                        .build();
+                    root.append(&expander);
+                }
+            }
+        }
+
         let output_label = gtk::Label::builder()
             .label(output_text.unwrap_or(""))
             .xalign(0.0)
@@ -150,29 +256,42 @@ impl ToolCard {
             .visible(show_actions)
             .build();
 
-        let reject_btn = gtk::Button::builder()
-            .label("Reject")
-            .css_classes(["destructive-action"])
-            .build();
-        let accept_btn = gtk::Button::builder()
-            .label("Accept")
-            .css_classes(["suggested-action"])
-            .build();
-
         {
             let tx = cmd_tx.clone();
             let id = call_id.to_string();
             let accept_c = accept_btn.clone();
             let reject_c = reject_btn.clone();
             let badge = status_badge.clone();
+            let checks = Rc::clone(&hunk_checks);
             accept_btn.connect_clicked(move |_| {
                 accept_c.set_sensitive(false);
                 reject_c.set_sensitive(false);
+                let list = checks.borrow();
+                let selected_hunks = if !list.is_empty() {
+                    let chosen: Vec<usize> = list
+                        .iter()
+                        .filter(|(_, cb)| cb.is_active())
+                        .map(|(idx, _)| *idx)
+                        .collect();
+                    for (_, cb) in list.iter() {
+                        cb.set_sensitive(false);
+                    }
+                    if chosen.len() == list.len() {
+                        None
+                    } else {
+                        Some(chosen)
+                    }
+                } else {
+                    None
+                };
+                drop(list);
+
                 badge.set_label("Approved");
                 badge.set_css_classes(&["caption", "status-pill", "status-approved"]);
                 let _ = tx.try_send(UiCommand::ResolveToolCall {
                     call_id: id.clone(),
                     approved: true,
+                    selected_hunks,
                 });
             });
         }
@@ -182,14 +301,19 @@ impl ToolCard {
             let accept_c = accept_btn.clone();
             let reject_c = reject_btn.clone();
             let badge = status_badge.clone();
+            let checks = Rc::clone(&hunk_checks);
             reject_btn.connect_clicked(move |_| {
                 accept_c.set_sensitive(false);
                 reject_c.set_sensitive(false);
+                for (_, cb) in checks.borrow().iter() {
+                    cb.set_sensitive(false);
+                }
                 badge.set_label("Rejected");
                 badge.set_css_classes(&["caption", "status-pill", "status-rejected"]);
                 let _ = tx.try_send(UiCommand::ResolveToolCall {
                     call_id: id.clone(),
                     approved: false,
+                    selected_hunks: None,
                 });
             });
         }
@@ -204,6 +328,7 @@ impl ToolCard {
             accept_btn,
             reject_btn,
             actions_row,
+            hunk_checks,
             output_label,
             output_expander,
         }
@@ -237,6 +362,9 @@ impl ToolCard {
     pub fn apply_outcome(&self, outcome: &ToolCallOutcome) {
         self.accept_btn.set_sensitive(false);
         self.reject_btn.set_sensitive(false);
+        for (_, cb) in self.hunk_checks.borrow().iter() {
+            cb.set_sensitive(false);
+        }
         self.actions_row.set_visible(false);
 
         let status_text = if !outcome.approved {

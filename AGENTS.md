@@ -31,9 +31,10 @@ fedora-harness/
             ├── window.rs          # 3-pane layout (AdwNavigationSplitView + AdwOverlaySplitView)
             └── widgets/
                 ├── sidebar.rs     # Repo picker (GtkFileDialog), Backend pill, worktree/task list
-                ├── chat_view.rs   # Streaming chat transcript, approval policy selector, composer
-                ├── tool_card.rs   # Collapsible ToolCallRequested cards with Accept / Reject
-                ├── diff_pane.rs   # GtkSourceView 5 unified diff synced with AdwStyleManager
+                ├── chat_view.rs   # Streaming chat, Pango markdown, GtkSourceView code cards, in-thread search
+                ├── markdown.rs    # Pure-GTK4 Markdown-to-Pango converter (escaped XML, safe schemes)
+                ├── tool_card.rs   # Collapsible ToolCallRequested cards with hunk checkboxes & Accept / Reject
+                ├── diff_pane.rs   # GtkSourceView 5 diff viewer + Branch Actions popover (Merge / PR / Patch)
                 ├── terminal_drawer.rs # Collapsible bottom VTE4 terminal in active worktree
                 └── preferences.rs # AdwPreferencesDialog (providers, keyring, Podman toggle)
 ```
@@ -85,38 +86,42 @@ cargo check --workspace
 cargo clippy --workspace --all-targets
 
 # Run unit & integration tests (event protocol, approval gate, patch safety,
-# Podman args, HostRunner, real-repo Git worktree lifecycle & commit,
-# local fake-SSE HTTP server + bearer auth + 401 parsing, MockProvider accept/reject/cancel)
+# multi-hunk diff filtering, Podman args, HostRunner, real-repo Git worktree lifecycle/merge,
+# SQLite search & Markdown export, local fake-SSE HTTP server, Pango markdown escaping)
 cargo test --workspace
 
 # Build binary
 cargo build --workspace
 
 # Headless GUI smoke test (must stay alive with zero GTK/Adwaita criticals)
-xvfb-run -a env G_DEBUG=fatal-criticals RUST_LOG=info timeout 5s ./target/debug/fedora-harness
+xvfb-run -a env GSK_RENDERER=cairo G_DEBUG=fatal-criticals RUST_LOG=info timeout 5s ./target/debug/fedora-harness
 ```
 
 ## Keyboard Shortcuts
 
 - `Ctrl+O` — Open Git repository
 - `Ctrl+N` — New isolated worktree task (with name prompt)
+- `Ctrl+F` — Find in active thread (`GtkSearchBar`)
+- `Ctrl+Shift+F` — Search across all threads (`AdwDialog`)
+- `Ctrl+Shift+E` — Export conversation as Markdown (`.md`)
 - `Ctrl+D` — Toggle `GtkSourceView 5` unified diff pane
 - `Ctrl+J` / `F12` — Toggle embedded `VTE4` terminal drawer
 - `Ctrl+,` — Open Preferences (provider presets, keyring API key, Test Connection, Podman toggle)
-- `Esc` — Cancel active LLM stream / pending approval waiter
+- `Esc` — Close search bar or cancel active LLM stream / pending approval waiter
 
 ## Desktop, Packaging & CI Assets
 
-- `.github/workflows/ci.yml` — Real `registry.fedoraproject.org/fedora:41` + `fedora:42` matrix CI with `actions/checkout@v7`, `actions/cache@v6`, `dnf`, `pkg-config`, `desktop-file-validate`, `appstream-util`, `clippy`, `test`, `build`, Fedora 42 SRPM verification (`scripts/build-srpm.sh` + `rpm -qp --info`), and `xvfb-run` smoke check
+- `.github/workflows/ci.yml` — Real `registry.fedoraproject.org/fedora:41` + `fedora:42` matrix CI with `actions/checkout@v7`, `actions/cache@v6`, `dnf`, `pkg-config`, `desktop-file-validate`, `appstream-util`, `clippy`, `test`, `build`, Fedora 42 offline vendored SRPM + `x86_64` RPM verification (`scripts/build-srpm.sh --binary`), and `xvfb-run` smoke check
+- `.github/workflows/release.yml` — Tag-triggered Fedora 42 publisher uploading `.src.rpm`, `.x86_64.rpm`, release tarball, and `SHA256SUMS.txt`
 - `data/io.github.fedora_harness.FedoraHarness.desktop`
-- `data/io.github.fedora_harness.FedoraHarness.metainfo.xml` (`0.5.0`)
+- `data/io.github.fedora_harness.FedoraHarness.metainfo.xml` (`0.6.0`)
 - `data/icons/hicolor/scalable/apps/io.github.fedora_harness.FedoraHarness.svg`
-- `packaging/fedora-harness.spec` (`0.5.0`, Rust >= 1.92)
+- `packaging/fedora-harness.spec` (`0.6.0`, Rust >= 1.92, offline vendored build)
 - `scripts/install-local.sh` — Builds release binary and installs into `~/.local/`
-- `scripts/build-srpm.sh` — Builds an SRPM via `git archive` + `rpmbuild -bs`
+- `scripts/build-srpm.sh` — Generates source + `cargo vendor` tarballs and builds SRPM (or `--binary` offline RPM)
 - `LICENSE` (MIT) & `README.md`
 
-## Phase 3–5 Core/UI Additions
+## Phase 3–6 Core/UI Additions
 
 - Read-only `list_dir` tool (safe worktree containment, capped at 200 entries)
 - Automatic `AGENTS.md` (preferred) / `CLAUDE.md` injection (16 KiB cap) + composer context badge
@@ -124,10 +129,12 @@ xvfb-run -a env G_DEBUG=fatal-criticals RUST_LOG=info timeout 5s ./target/debug/
 - Configurable `AppConfig::max_tool_rounds` (default `8`) & `command_timeout_secs` (default `120`, enforced with `kill_on_drop(true)`)
 - Live streaming `run_command` output (`ToolOutputDelta`, 4 KiB chunks, 256 KiB buffer cap, 32 KiB UI preview cap)
 - Multi-line `GtkTextView` composer (`Enter` send, `Shift+Enter` newline, `Alt+Up/Down` prompt history)
-- Exact local slash commands: `/help`, `/status`, `/diff`, `/clear`
+- Exact local slash commands: `/help`, `/status`, `/diff`, `/export`, `/clear`
 - Task rename (`AdwAlertDialog` -> `UiCommand::RenameTask`) and live model picker popover (`UiCommand::FetchModels` / `HarnessEvent::ModelsLoaded`)
 - Persistent window geometry, diff-pane visibility, and `last_task_id`
-- `GitWorktreeManager::revert_file`, `extract_file_diff`, `branch_status` (ahead commits), and `export_branch_patch` (`.patch` export via `GtkFileDialog::save` + async `replace_contents_future`)
+- `GitWorktreeManager::revert_file`, `extract_file_diff`, `branch_status`, `export_branch_patch`, `merge_to_base` (dirty-checkout guard + clean conflict abort), and `create_github_pr` (via `gh pr create`)
+- Multi-hunk LCS unified diff generation, `parse_unified_diff_hunks`, `filter_unified_diff_hunks`, and per-hunk approval checkboxes on `apply_patch` `ToolCard`s
+- Pure-GTK4 Markdown-to-Pango rendering (`markdown.rs`) and `GtkSourceView 5` syntax-highlighted code cards (weak ref dark-mode sync)
+- In-thread search (`Ctrl+F`), global SQLite search dialog (`Ctrl+Shift+F`, wildcard-escaped `LIKE`), and Markdown thread export (`Ctrl+Shift+E` / `/export`)
 - Sidebar `GtkSearchEntry` live filter & `RemoveRepo` (untracks without deleting files)
-- Pure-GTK4 fenced code-block cards with **Copy** button in assistant messages
-- Primary menu with **Preferences** (including **Agent Limits** `AdwSpinRow`s), **Keyboard Shortcuts**, and `AdwAboutDialog`
+- Primary menu with **Search All Threads…**, **Export Conversation (.md)**, **Preferences** (including **Agent Limits** `AdwSpinRow`s), **Keyboard Shortcuts**, and `AdwAboutDialog`

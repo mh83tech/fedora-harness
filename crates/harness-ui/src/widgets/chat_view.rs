@@ -9,7 +9,11 @@ use harness_core::{
     AppConfig, ApprovalMode, ChatMessage, MessageRole, TokenUsage, ToolCallOutcome, ToolCallRecord,
     ToolCallRequest, UiCommand, UiCommandSender,
 };
+use libadwaita as adw;
+use sourceview5::prelude::*;
+use sourceview5::{Buffer as SourceBuffer, LanguageManager, StyleSchemeManager, View as SourceView};
 
+use crate::widgets::markdown::{is_valid_gtk_label_markup, markdown_to_pango};
 use crate::widgets::tool_card::ToolCard;
 
 #[derive(Clone)]
@@ -21,11 +25,19 @@ struct AssistantMsgWidgets {
     reasoning_label: gtk::Label,
 }
 
+type SearchableItem = (gtk::Box, Rc<RefCell<String>>);
+
 #[derive(Clone)]
 pub struct ChatView {
     pub root: gtk::Box,
     scroller: gtk::ScrolledWindow,
     messages_box: gtk::Box,
+    search_bar: gtk::SearchBar,
+    search_entry: gtk::SearchEntry,
+    search_count_label: gtk::Label,
+    searchable_items: Rc<RefCell<Vec<SearchableItem>>>,
+    search_matches: Rc<RefCell<Vec<usize>>>,
+    search_current: Rc<RefCell<Option<usize>>>,
     text_view: gtk::TextView,
     text_buffer: gtk::TextBuffer,
     send_btn: gtk::Button,
@@ -55,6 +67,52 @@ impl ChatView {
             .hexpand(true)
             .vexpand(true)
             .build();
+
+        // In-thread collapsible search bar (Ctrl+F)
+        let search_entry = gtk::SearchEntry::builder()
+            .placeholder_text("Find in thread…")
+            .hexpand(true)
+            .build();
+        let search_count_label = gtk::Label::builder()
+            .label("0 / 0")
+            .css_classes(["caption", "dim-label", "monospace"])
+            .margin_start(6)
+            .margin_end(4)
+            .build();
+        let prev_btn = gtk::Button::builder()
+            .icon_name("go-up-symbolic")
+            .tooltip_text("Previous match")
+            .css_classes(["flat", "circular"])
+            .build();
+        let next_btn = gtk::Button::builder()
+            .icon_name("go-down-symbolic")
+            .tooltip_text("Next match")
+            .css_classes(["flat", "circular"])
+            .build();
+        let close_search_btn = gtk::Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text("Close search (Esc)")
+            .css_classes(["flat", "circular"])
+            .build();
+
+        let search_row = gtk::Box::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(4)
+            .hexpand(true)
+            .build();
+        search_row.append(&search_entry);
+        search_row.append(&search_count_label);
+        search_row.append(&prev_btn);
+        search_row.append(&next_btn);
+        search_row.append(&close_search_btn);
+
+        let search_bar = gtk::SearchBar::builder()
+            .child(&search_row)
+            .search_mode_enabled(false)
+            .show_close_button(false)
+            .build();
+        search_bar.connect_entry(&search_entry);
+        root.append(&search_bar);
 
         let messages_box = gtk::Box::builder()
             .orientation(Orientation::Vertical)
@@ -291,10 +349,21 @@ impl ChatView {
         composer_outer.append(&meta_row);
         root.append(&composer_outer);
 
+        let searchable_items: Rc<RefCell<Vec<SearchableItem>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let search_matches: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+        let search_current: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
+
         let view = Self {
             root,
             scroller,
             messages_box,
+            search_bar,
+            search_entry: search_entry.clone(),
+            search_count_label,
+            searchable_items,
+            search_matches,
+            search_current,
             text_view,
             text_buffer,
             send_btn,
@@ -308,8 +377,132 @@ impl ChatView {
             suppress_mode_signal,
             cmd_tx,
         };
+
+        {
+            let v = view.clone();
+            search_entry.connect_search_changed(move |_| v.run_search());
+        }
+        {
+            let v = view.clone();
+            search_entry.connect_activate(move |_| v.step_search(true));
+        }
+        {
+            let v = view.clone();
+            prev_btn.connect_clicked(move |_| v.step_search(false));
+        }
+        {
+            let v = view.clone();
+            next_btn.connect_clicked(move |_| v.step_search(true));
+        }
+        {
+            let v = view.clone();
+            close_search_btn.connect_clicked(move |_| v.close_search());
+        }
+
         view.show_welcome();
         view
+    }
+
+    pub fn open_search(&self) {
+        self.search_bar.set_search_mode(true);
+        self.search_entry.grab_focus();
+        self.search_entry.select_region(0, -1);
+        self.run_search();
+    }
+
+    pub fn close_search(&self) {
+        self.search_bar.set_search_mode(false);
+        self.search_entry.set_text("");
+        self.clear_search_highlights();
+        self.search_count_label.set_label("0 / 0");
+        self.focus_composer();
+    }
+
+    pub fn is_search_open(&self) -> bool {
+        self.search_bar.is_search_mode()
+    }
+
+    fn clear_search_highlights(&self) {
+        for (bubble, _) in self.searchable_items.borrow().iter() {
+            bubble.remove_css_class("message-search-match");
+            bubble.remove_css_class("message-search-current");
+        }
+        self.search_matches.borrow_mut().clear();
+        *self.search_current.borrow_mut() = None;
+    }
+
+    fn run_search(&self) {
+        self.clear_search_highlights();
+        let query = self.search_entry.text().to_string().to_lowercase();
+        let query = query.trim();
+        if query.is_empty() {
+            self.search_count_label.set_label("0 / 0");
+            return;
+        }
+
+        let items = self.searchable_items.borrow();
+        let mut matches = Vec::new();
+        for (idx, (bubble, text_rc)) in items.iter().enumerate() {
+            if text_rc.borrow().to_lowercase().contains(query) {
+                bubble.add_css_class("message-search-match");
+                matches.push(idx);
+            }
+        }
+        drop(items);
+
+        let total = matches.len();
+        if total == 0 {
+            self.search_count_label.set_label("0 / 0");
+            return;
+        }
+
+        *self.search_matches.borrow_mut() = matches;
+        *self.search_current.borrow_mut() = Some(0);
+        self.focus_current_search_match();
+    }
+
+    fn step_search(&self, forward: bool) {
+        let total = self.search_matches.borrow().len();
+        if total == 0 {
+            return;
+        }
+        let next = match *self.search_current.borrow() {
+            None => 0,
+            Some(i) if forward => (i + 1) % total,
+            Some(0) => total - 1,
+            Some(i) => i - 1,
+        };
+        *self.search_current.borrow_mut() = Some(next);
+        self.focus_current_search_match();
+    }
+
+    fn focus_current_search_match(&self) {
+        let matches = self.search_matches.borrow();
+        let Some(cur_pos) = *self.search_current.borrow() else {
+            return;
+        };
+        let Some(&item_idx) = matches.get(cur_pos) else {
+            return;
+        };
+        let total = matches.len();
+        drop(matches);
+
+        let items = self.searchable_items.borrow();
+        for (idx, (bubble, _)) in items.iter().enumerate() {
+            if idx == item_idx {
+                bubble.add_css_class("message-search-current");
+                if let Some(bounds) = bubble.compute_bounds(&self.messages_box) {
+                    let y = bounds.y() as f64;
+                    let adj = self.scroller.vadjustment();
+                    let target = (y - 32.0).clamp(0.0, (adj.upper() - adj.page_size()).max(0.0));
+                    adj.set_value(target);
+                }
+            } else {
+                bubble.remove_css_class("message-search-current");
+            }
+        }
+        self.search_count_label
+            .set_label(&format!("{} / {total}", cur_pos + 1));
     }
 
     pub fn show_welcome(&self) {
@@ -331,8 +524,8 @@ impl ChatView {
             &gtk::Label::builder()
                 .label(
                     "Open a local Git repository (Ctrl+O) to spin up an isolated worktree.\n\
-                     Shortcuts: Ctrl+N new task · Ctrl+D diff pane · Ctrl+J / F12 terminal · Ctrl+, preferences · Esc stop.\n\
-                     Composer: Enter to send · Shift+Enter for newline · Alt+Up/Down history · /help for slash commands.",
+                     Shortcuts: Ctrl+N new task · Ctrl+F find · Ctrl+Shift+F search all · Ctrl+Shift+E export .md\n\
+                     Ctrl+D diff pane · Ctrl+J / F12 terminal · Ctrl+, preferences · Esc stop · /help commands",
                 )
                 .justify(gtk::Justification::Center)
                 .wrap(true)
@@ -348,6 +541,10 @@ impl ChatView {
         }
         self.assistant_msgs.borrow_mut().clear();
         self.tool_cards.borrow_mut().clear();
+        self.searchable_items.borrow_mut().clear();
+        self.search_matches.borrow_mut().clear();
+        *self.search_current.borrow_mut() = None;
+        self.search_count_label.set_label("0 / 0");
     }
 
     pub fn update_config_badge(&self, config: &AppConfig, mode: ApprovalMode) {
@@ -453,6 +650,9 @@ impl ChatView {
                 .selectable(true)
                 .build(),
         );
+        self.searchable_items
+            .borrow_mut()
+            .push((bubble.clone(), Rc::new(RefCell::new(content.to_string()))));
         self.messages_box.append(&bubble);
         self.scroll_to_bottom();
     }
@@ -475,11 +675,11 @@ impl ChatView {
         self.scroll_to_bottom();
     }
 
-    /// Re-renders streamed assistant messages containing fenced code blocks into native GTK4 cards.
+    /// Re-renders streamed assistant messages with full Pango Markdown and syntax-highlighted code cards.
     pub fn finalize_active_messages(&self) {
         for w in self.assistant_msgs.borrow().values() {
             let text = w.body_text.borrow().clone();
-            if text.contains("```") {
+            if !text.is_empty() {
                 render_rich_content(&w.content_box, &text);
             }
         }
@@ -575,11 +775,15 @@ impl ChatView {
         content_box.append(&live_label);
         bubble.append(&content_box);
 
+        let body_text = Rc::new(RefCell::new(String::new()));
+        self.searchable_items
+            .borrow_mut()
+            .push((bubble.clone(), Rc::clone(&body_text)));
         self.messages_box.append(&bubble);
 
         let w = AssistantMsgWidgets {
             content_box,
-            body_text: Rc::new(RefCell::new(String::new())),
+            body_text,
             live_label,
             reasoning_expander,
             reasoning_label,
@@ -600,7 +804,7 @@ impl ChatView {
 }
 
 /// Pure-GTK4 markdown renderer splitting prose and triple-backtick fenced code blocks
-/// into selectable labels and native copyable code cards (no WebKit / HTML).
+/// into Pango-formatted selectable labels and native GtkSourceView 5 code cards (no WebKit / HTML).
 fn render_rich_content(container: &gtk::Box, markdown: &str) {
     while let Some(child) = container.first_child() {
         container.remove(&child);
@@ -642,14 +846,51 @@ fn render_rich_content(container: &gtk::Box, markdown: &str) {
 }
 
 fn append_prose(container: &gtk::Box, text: &str) {
-    container.append(
-        &gtk::Label::builder()
-            .label(text)
-            .xalign(0.0)
-            .wrap(true)
-            .selectable(true)
-            .build(),
-    );
+    let label = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .selectable(true)
+        .build();
+    let markup = markdown_to_pango(text);
+    if is_valid_gtk_label_markup(&markup) {
+        label.set_use_markup(true);
+        label.set_markup(&markup);
+    } else {
+        label.set_text(text);
+    }
+    container.append(&label);
+}
+
+fn resolve_source_language(lang: &str) -> Option<sourceview5::Language> {
+    let trimmed = lang.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "text" || trimmed == "txt" || trimmed == "plain" {
+        return None;
+    }
+    let normalized = match trimmed.as_str() {
+        "rs" => "rust",
+        "py" => "python3",
+        "js" => "javascript",
+        "ts" => "typescript",
+        "sh" | "bash" | "zsh" | "shell" => "sh",
+        "yml" => "yaml",
+        "md" => "markdown",
+        "patch" => "diff",
+        "c++" => "cpp",
+        "rb" => "ruby",
+        "cs" => "c-sharp",
+        other => other,
+    };
+    let mgr = LanguageManager::default();
+    mgr.language(normalized)
+        .or_else(|| mgr.guess_language(Some(&format!("file.{trimmed}")), None))
+}
+
+fn apply_code_scheme(buffer: &SourceBuffer, dark: bool) {
+    let scheme_mgr = StyleSchemeManager::default();
+    let preferred = if dark { "Adwaita-dark" } else { "Adwaita" };
+    if let Some(scheme) = scheme_mgr.scheme(preferred) {
+        buffer.set_style_scheme(Some(&scheme));
+    }
 }
 
 fn append_code_card(container: &gtk::Box, lang: &str, code: &str) {
@@ -686,16 +927,38 @@ fn append_code_card(container: &gtk::Box, lang: &str, code: &str) {
     header.append(&copy_btn);
     card.append(&header);
 
-    let code_label = gtk::Label::builder()
-        .label(code)
-        .xalign(0.0)
-        .selectable(true)
-        .css_classes(["monospace", "caption"])
-        .build();
+    let buffer = match resolve_source_language(lang) {
+        Some(language) => SourceBuffer::with_language(&language),
+        None => SourceBuffer::new(None),
+    };
+    buffer.set_highlight_syntax(true);
+    buffer.set_text(code);
+
+    let style_mgr = adw::StyleManager::default();
+    apply_code_scheme(&buffer, style_mgr.is_dark());
+    let weak_buf = buffer.downgrade();
+    style_mgr.connect_dark_notify(move |sm| {
+        if let Some(buf) = weak_buf.upgrade() {
+            apply_code_scheme(&buf, sm.is_dark());
+        }
+    });
+
+    let code_view = SourceView::with_buffer(&buffer);
+    code_view.set_editable(false);
+    code_view.set_cursor_visible(false);
+    code_view.set_monospace(true);
+    code_view.set_show_line_numbers(false);
+    code_view.set_left_margin(6);
+    code_view.set_right_margin(6);
+    code_view.set_top_margin(6);
+    code_view.set_bottom_margin(6);
+
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
-        .vscrollbar_policy(gtk::PolicyType::Never)
-        .child(&code_label)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .max_content_height(420)
+        .propagate_natural_height(true)
+        .child(&code_view)
         .build();
     card.append(&scroller);
     container.append(&card);

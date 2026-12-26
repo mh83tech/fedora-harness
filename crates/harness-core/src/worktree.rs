@@ -15,10 +15,33 @@ pub enum WorktreeError {
     GitFailed { args: String, stderr: String },
     #[error("nothing to commit in worktree")]
     NothingToCommit,
+    #[error("main repository checkout has uncommitted changes; commit or stash before merging")]
+    MainCheckoutDirty,
+    #[error("merge conflict aborted cleanly: {0}")]
+    MergeConflict(String),
+    #[error("task branch has no commits ahead of base branch; commit worktree changes first")]
+    NoCommitsAhead,
+    #[error("GitHub CLI (gh) error: {0}")]
+    GhCliError(String),
     #[error("invalid path inside worktree: {0}")]
     InvalidPath(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeReport {
+    pub target_branch: String,
+    pub merged_branch: String,
+    pub commit_sha: String,
+    pub fast_forward: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrReport {
+    pub url: String,
+    pub branch: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,6 +299,129 @@ impl GitWorktreeManager {
         } else {
             Ok(format!("Nothing to revert for {rel_path}"))
         }
+    }
+
+    /// Merges the isolated task branch into the main repository checkout's current branch.
+    /// Rejects dirty main checkouts and branches with zero commits ahead; aborts cleanly on conflicts.
+    pub fn merge_to_base(
+        &self,
+        repo_path: &Path,
+        worktree_path: &Path,
+        branch_name: &str,
+    ) -> Result<MergeReport, WorktreeError> {
+        if self.branch_status(repo_path, worktree_path).ahead_commits == 0 {
+            return Err(WorktreeError::NoCommitsAhead);
+        }
+
+        let main_status = run_git(repo_path, &["status", "--porcelain"])?;
+        if !main_status.trim().is_empty() {
+            return Err(WorktreeError::MainCheckoutDirty);
+        }
+
+        let target_branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "HEAD".to_string());
+
+        let fast_forward = Command::new("git")
+            .arg("-C")
+            .arg(repo_path)
+            .args(["merge-base", "--is-ancestor", "HEAD", branch_name])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        let merge_output = Command::new("git")
+            .arg("-C")
+            .arg(repo_path)
+            .args(["merge", "--no-edit", branch_name])
+            .output()?;
+        if !merge_output.status.success() {
+            let stderr = String::from_utf8_lossy(&merge_output.stderr)
+                .trim()
+                .to_string();
+            let stdout = String::from_utf8_lossy(&merge_output.stdout)
+                .trim()
+                .to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            let _ = run_git(repo_path, &["merge", "--abort"]);
+            return Err(WorktreeError::MergeConflict(detail));
+        }
+
+        let commit_sha = run_git(repo_path, &["rev-parse", "--short", "HEAD"])?
+            .trim()
+            .to_string();
+
+        Ok(MergeReport {
+            target_branch,
+            merged_branch: branch_name.to_string(),
+            commit_sha,
+            fast_forward,
+        })
+    }
+
+    /// Pushes the isolated task branch to `origin` and opens a GitHub pull request via `gh`.
+    pub fn create_github_pr(
+        &self,
+        worktree_path: &Path,
+        branch_name: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<PrReport, WorktreeError> {
+        run_git(worktree_path, &["push", "-u", "origin", branch_name])?;
+
+        let clean_title = if title.trim().is_empty() {
+            branch_name.to_string()
+        } else {
+            title.trim().to_string()
+        };
+
+        let mut cmd = Command::new("gh");
+        cmd.current_dir(worktree_path).args([
+            "pr",
+            "create",
+            "--head",
+            branch_name,
+            "--title",
+            &clean_title,
+            "--body",
+            body,
+        ]);
+        if draft {
+            cmd.arg("--draft");
+        }
+
+        let output = cmd.output().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                WorktreeError::GhCliError(
+                    "gh CLI not found. Install on Fedora with: sudo dnf install gh".into(),
+                )
+            } else {
+                WorktreeError::Io(e)
+            }
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(WorktreeError::GhCliError(stderr));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let url = stdout
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string();
+
+        Ok(PrReport {
+            url,
+            branch: branch_name.to_string(),
+            title: clean_title,
+        })
     }
 }
 
@@ -595,5 +741,70 @@ mod tests {
         assert!(patch.contains("+committed line"));
         assert!(patch.contains("DIRTY.md"));
         assert!(patch.contains("+dirty line"));
+    }
+
+    #[test]
+    fn merge_to_base_merges_committed_branch_and_guards_dirty_and_conflicts() {
+        let repo_tmp = tempfile::tempdir().unwrap();
+        let wt_tmp = tempfile::tempdir().unwrap();
+        init_sample_repo(repo_tmp.path());
+
+        let mgr = GitWorktreeManager::new(wt_tmp.path().to_path_buf());
+        let root = GitWorktreeManager::ensure_git_repo(repo_tmp.path()).unwrap();
+        let wt = mgr
+            .add_worktree(&root, "repo-merge", "merge-test", None)
+            .unwrap();
+
+        // No commits ahead -> rejected.
+        assert!(matches!(
+            mgr.merge_to_base(&root, &wt.worktree_path, &wt.branch_name),
+            Err(WorktreeError::NoCommitsAhead)
+        ));
+
+        fs::write(wt.worktree_path.join("FEATURE.md"), "new feature\n").unwrap();
+        mgr.commit_all(&wt.worktree_path, "feat: add feature doc")
+            .unwrap();
+
+        // Dirty main checkout -> rejected.
+        fs::write(root.join("README.md"), "# Dirty\n").unwrap();
+        assert!(matches!(
+            mgr.merge_to_base(&root, &wt.worktree_path, &wt.branch_name),
+            Err(WorktreeError::MainCheckoutDirty)
+        ));
+        run_git(&root, &["checkout", "--", "README.md"]).unwrap();
+
+        // Clean fast-forward merge succeeds.
+        let report = mgr
+            .merge_to_base(&root, &wt.worktree_path, &wt.branch_name)
+            .expect("fast-forward merge");
+        assert_eq!(report.target_branch, "main");
+        assert!(report.fast_forward);
+        assert!(root.join("FEATURE.md").exists());
+
+        // Create conflicting task branch.
+        let wt_conflict = mgr
+            .add_worktree(&root, "repo-merge", "conflict-test", None)
+            .unwrap();
+        fs::write(wt_conflict.worktree_path.join("README.md"), "branch edit\n").unwrap();
+        mgr.commit_all(&wt_conflict.worktree_path, "branch readme edit")
+            .unwrap();
+
+        fs::write(root.join("README.md"), "main edit\n").unwrap();
+        run_git(&root, &["add", "README.md"]).unwrap();
+        run_git(&root, &["commit", "-m", "main readme edit"]).unwrap();
+
+        assert!(matches!(
+            mgr.merge_to_base(&root, &wt_conflict.worktree_path, &wt_conflict.branch_name),
+            Err(WorktreeError::MergeConflict(_))
+        ));
+        // Main checkout must stay clean and keep its own content after abort.
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "main edit\n"
+        );
+        assert!(run_git(&root, &["status", "--porcelain"])
+            .unwrap()
+            .trim()
+            .is_empty());
     }
 }

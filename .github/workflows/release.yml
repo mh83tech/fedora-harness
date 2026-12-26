@@ -22,7 +22,8 @@ jobs:
       - name: Install Fedora build & release dependencies
         run: |
           dnf install -y \
-            git gcc pkgconf-pkg-config curl rpm-build gh tar gzip \
+            git gcc pkgconf-pkg-config curl rpm-build gh tar gzip xz \
+            desktop-file-utils libappstream-glib \
             gtk4-devel libadwaita-devel gtksourceview5-devel \
             vte291-gtk4-devel libsecret-devel openssl-devel sqlite-devel
 
@@ -46,11 +47,12 @@ jobs:
           restore-keys: |
             fedora-42-release-
 
-      - name: Build SRPM
+      - name: Build offline SRPM & binary RPM
         run: |
           mkdir -p dist
-          ./scripts/build-srpm.sh
+          RPMBUILD_OPTS="--nodeps" ./scripts/build-srpm.sh --binary
           cp ~/rpmbuild/SRPMS/fedora-harness-*.src.rpm dist/
+          cp ~/rpmbuild/RPMS/x86_64/fedora-harness-*.rpm dist/
 
       - name: Build release binary & tarball
         run: |

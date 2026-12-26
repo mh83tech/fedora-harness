@@ -16,17 +16,23 @@ use crate::llm::{
     fetch_models, load_repo_instructions, provider_from_config, system_prompt_with_instructions,
     test_connection, LlmMessage, LlmRequest, LlmStreamEvent,
 };
-use crate::storage::Storage;
+use crate::storage::{format_thread_markdown, Storage};
 use crate::tools::approval::{ApprovalGate, GateDecision};
+use crate::tools::patch::{filter_unified_diff_hunks, parse_unified_diff_hunks};
 use crate::tools::{summarize_tool_call, tool_definitions, ToolExecutor};
 use crate::worktree::{diff_summary_from_preview, GitWorktreeManager};
 
 pub type UiCommandSender = Sender<UiCommand>;
 pub type HarnessEventReceiver = Receiver<HarnessEvent>;
 
+struct ApprovalResolution {
+    approved: bool,
+    selected_hunks: Option<Vec<usize>>,
+}
+
 struct PendingWaiter {
     task_id: String,
-    tx: oneshot::Sender<bool>,
+    tx: oneshot::Sender<ApprovalResolution>,
 }
 
 struct SharedState {
@@ -132,8 +138,25 @@ async fn run_loop(
             UiCommand::CommitWorktree { task_id, message } => {
                 handle_commit_worktree(&state, &task_id, &message, &ev_tx).await;
             }
+            UiCommand::MergeWorktree { task_id } => {
+                handle_merge_worktree(&state, &task_id, &ev_tx).await;
+            }
+            UiCommand::CreatePullRequest {
+                task_id,
+                title,
+                body,
+                draft,
+            } => {
+                handle_create_pr(&state, &task_id, &title, &body, draft, &ev_tx).await;
+            }
             UiCommand::ExportPatch { task_id } => {
                 handle_export_patch(&state, &task_id, &ev_tx).await;
+            }
+            UiCommand::ExportThreadMarkdown { task_id } => {
+                handle_export_markdown(&state, &task_id, &ev_tx).await;
+            }
+            UiCommand::SearchMessages { query } => {
+                handle_search_messages(&state, &query, &ev_tx).await;
             }
             UiCommand::RevertFile { task_id, path } => {
                 handle_revert_file(&state, &task_id, &path, &ev_tx).await;
@@ -198,8 +221,12 @@ async fn run_loop(
             UiCommand::RefreshDiff { task_id } => {
                 emit_diff(&state, &task_id, &ev_tx).await;
             }
-            UiCommand::ResolveToolCall { call_id, approved } => {
-                handle_resolve_tool_call(&state, &call_id, approved, &ev_tx).await;
+            UiCommand::ResolveToolCall {
+                call_id,
+                approved,
+                selected_hunks,
+            } => {
+                handle_resolve_tool_call(&state, &call_id, approved, selected_hunks, &ev_tx).await;
             }
             UiCommand::CancelTask { task_id } => {
                 handle_cancel_task(&state, &task_id, &ev_tx, true).await;
@@ -276,7 +303,10 @@ async fn handle_cancel_task(
             .collect();
         for cid in &to_remove {
             if let Some(waiter) = s.pending_waiters.remove(cid) {
-                let _ = waiter.tx.send(false);
+                let _ = waiter.tx.send(ApprovalResolution {
+                    approved: false,
+                    selected_hunks: None,
+                });
             }
             let _ = s
                 .storage
@@ -596,6 +626,158 @@ async fn handle_export_patch(
     }
 }
 
+async fn handle_merge_worktree(
+    state: &Arc<Mutex<SharedState>>,
+    task_id: &str,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let target = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let task = s.storage.get_task(task_id).ok().flatten();
+        let repo = task
+            .as_ref()
+            .and_then(|t| s.storage.get_repo(&t.repo_id).ok().flatten());
+        (task, repo, s.worktrees.clone())
+    };
+
+    let (Some(task), Some(repo), mgr) = target else {
+        send_error(ev_tx, "merge", "Task or repository not found").await;
+        return;
+    };
+
+    let repo_root = repo.root_path.clone();
+    let wt_path = task.worktree_path.clone();
+    let branch_name = task.branch_name.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        mgr.merge_to_base(&repo_root, &wt_path, &branch_name)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(report)) => {
+            let _ = ev_tx
+                .send(HarnessEvent::WorktreeMerged {
+                    task_id: task_id.to_string(),
+                    target_branch: report.target_branch,
+                    merged_branch: report.merged_branch,
+                    commit_sha: report.commit_sha,
+                    fast_forward: report.fast_forward,
+                })
+                .await;
+            emit_diff(state, task_id, ev_tx).await;
+        }
+        Ok(Err(e)) => send_error(ev_tx, "merge", e.to_string()).await,
+        Err(e) => send_error(ev_tx, "merge", e.to_string()).await,
+    }
+}
+
+async fn handle_create_pr(
+    state: &Arc<Mutex<SharedState>>,
+    task_id: &str,
+    title: &str,
+    body: &str,
+    draft: bool,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let target = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        s.storage
+            .get_task(task_id)
+            .ok()
+            .flatten()
+            .map(|t| (t, s.worktrees.clone()))
+    };
+
+    let Some((task, mgr)) = target else {
+        send_error(ev_tx, "pull_request", "Task not found").await;
+        return;
+    };
+
+    let wt_path = task.worktree_path.clone();
+    let branch_name = task.branch_name.clone();
+    let title_owned = title.to_string();
+    let body_owned = body.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        mgr.create_github_pr(&wt_path, &branch_name, &title_owned, &body_owned, draft)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(report)) => {
+            let _ = ev_tx
+                .send(HarnessEvent::PullRequestCreated {
+                    task_id: task_id.to_string(),
+                    url: report.url,
+                    branch: report.branch,
+                    title: report.title,
+                })
+                .await;
+        }
+        Ok(Err(e)) => send_error(ev_tx, "pull_request", e.to_string()).await,
+        Err(e) => send_error(ev_tx, "pull_request", e.to_string()).await,
+    }
+}
+
+async fn handle_export_markdown(
+    state: &Arc<Mutex<SharedState>>,
+    task_id: &str,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let payload = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(task) = s.storage.get_task(task_id).ok().flatten() else {
+            return send_error_detached(ev_tx, "export_markdown", "Task not found");
+        };
+        let repo = s.storage.get_repo(&task.repo_id).ok().flatten();
+        let messages = s.storage.list_messages(task_id).unwrap_or_default();
+        let tool_calls = s.storage.list_tool_calls(task_id).unwrap_or_default();
+        let markdown = format_thread_markdown(&task, repo.as_ref(), &messages, &tool_calls);
+        let slug = crate::worktree::sanitize_slug(&task.title);
+        (format!("{slug}.md"), markdown)
+    };
+
+    let _ = ev_tx
+        .send(HarnessEvent::ThreadMarkdownExported {
+            task_id: task_id.to_string(),
+            suggested_filename: payload.0,
+            markdown: payload.1,
+        })
+        .await;
+}
+
+async fn handle_search_messages(
+    state: &Arc<Mutex<SharedState>>,
+    query: &str,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let res = state
+        .lock()
+        .ok()
+        .map(|s| s.storage.search_messages(query, 50));
+
+    match res {
+        Some(Ok(hits)) => {
+            let _ = ev_tx
+                .send(HarnessEvent::SearchResults {
+                    query: query.to_string(),
+                    hits,
+                })
+                .await;
+        }
+        Some(Err(e)) => send_error(ev_tx, "search", e.to_string()).await,
+        None => {}
+    }
+}
+
 async fn handle_rename_task(
     state: &Arc<Mutex<SharedState>>,
     task_id: &str,
@@ -725,6 +907,7 @@ async fn handle_resolve_tool_call(
     state: &Arc<Mutex<SharedState>>,
     call_id: &str,
     approved: bool,
+    selected_hunks: Option<Vec<usize>>,
     ev_tx: &Sender<HarnessEvent>,
 ) {
     let (result, waiter) = {
@@ -740,7 +923,10 @@ async fn handle_resolve_tool_call(
     match result {
         Ok(_) => {
             if let Some(w) = waiter {
-                let _ = w.tx.send(approved);
+                let _ = w.tx.send(ApprovalResolution {
+                    approved,
+                    selected_hunks,
+                });
             }
         }
         Err(e) => {
@@ -789,7 +975,7 @@ async fn run_agent_turn(
     ev_tx: Sender<HarnessEvent>,
 ) {
     if let Some(slash) = match user_content.trim() {
-        "/clear" | "/diff" | "/status" | "/help" => Some(user_content.trim().to_string()),
+        "/clear" | "/diff" | "/status" | "/help" | "/export" => Some(user_content.trim().to_string()),
         _ => None,
     } {
         handle_slash_command(&state, &task_id, &slash, &ev_tx).await;
@@ -1028,8 +1214,12 @@ async fn run_agent_turn(
                 (decision, waiter)
             };
 
-            let approved = match decision {
-                GateDecision::Approved => true,
+            let preview_diff_for_filter = preview_diff.clone();
+            let resolution = match decision {
+                GateDecision::Approved => ApprovalResolution {
+                    approved: true,
+                    selected_hunks: None,
+                },
                 GateDecision::Denied(reason) => {
                     let outcome = ToolCallOutcome {
                         call_id: tc.id.clone(),
@@ -1072,13 +1262,19 @@ async fn run_agent_turn(
                             .await;
                     }
                     match waiter_rx {
-                        Some(rx) => rx.await.unwrap_or(false),
-                        None => false,
+                        Some(rx) => rx.await.unwrap_or(ApprovalResolution {
+                            approved: false,
+                            selected_hunks: None,
+                        }),
+                        None => ApprovalResolution {
+                            approved: false,
+                            selected_hunks: None,
+                        },
                     }
                 }
             };
 
-            if !approved {
+            if !resolution.approved {
                 let msg = "User rejected this tool call.".to_string();
                 if let Ok(s) = state.lock() {
                     let _ = s
@@ -1108,6 +1304,32 @@ async fn run_agent_turn(
                 continue;
             }
 
+            let mut exec_args = parsed_args.clone();
+            let mut hunk_note: Option<String> = None;
+            let mut hunk_filter_err: Option<String> = None;
+            if tc.function.name == "apply_patch" {
+                if let Some(ref indices) = resolution.selected_hunks {
+                    if let Some(ref diff_text) = preview_diff_for_filter {
+                        let all_hunks = parse_unified_diff_hunks(diff_text);
+                        if !all_hunks.is_empty() && indices.len() < all_hunks.len() {
+                            match filter_unified_diff_hunks(diff_text, indices) {
+                                Ok(filtered) => {
+                                    exec_args = serde_json::json!({ "patch": filtered });
+                                    hunk_note = Some(format!(
+                                        " (applied {}/{} hunks)",
+                                        indices.len(),
+                                        all_hunks.len()
+                                    ));
+                                }
+                                Err(e) => {
+                                    hunk_filter_err = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
             let fwd_ev_tx = ev_tx.clone();
             let fwd_tid = task_id.clone();
@@ -1124,24 +1346,34 @@ async fn run_agent_turn(
                 }
             });
 
-            let exec_res = ToolExecutor::execute(
-                &task.worktree_path,
-                &backend,
-                &tc.function.name,
-                &parsed_args,
-                config.command_timeout_secs,
-                if tc.function.name == "run_command" {
-                    Some(out_tx)
-                } else {
-                    drop(out_tx);
-                    None
-                },
-            )
-            .await;
+            let exec_res = if let Some(err) = hunk_filter_err {
+                drop(out_tx);
+                Err(err)
+            } else {
+                ToolExecutor::execute(
+                    &task.worktree_path,
+                    &backend,
+                    &tc.function.name,
+                    &exec_args,
+                    config.command_timeout_secs,
+                    if tc.function.name == "run_command" {
+                        Some(out_tx)
+                    } else {
+                        drop(out_tx);
+                        None
+                    },
+                )
+                .await
+            };
             let _ = forwarder.await;
 
             let (success, output) = match exec_res {
-                Ok(out) => (true, out),
+                Ok(mut out) => {
+                    if let Some(note) = hunk_note {
+                        out.push_str(&note);
+                    }
+                    (true, out)
+                }
                 Err(err) => (false, err),
             };
             let status_label = if success { "completed" } else { "failed" };
@@ -1197,17 +1429,29 @@ async fn handle_slash_command(
         return;
     }
 
+    if slash == "/export" {
+        handle_export_markdown(state, task_id, ev_tx).await;
+        let _ = ev_tx
+            .send(HarnessEvent::TaskCompleted {
+                task_id: task_id.to_string(),
+            })
+            .await;
+        return;
+    }
+
     let reply = match slash {
         "/help" => [
             "**Local Slash Commands**",
             "- `/help` — Show this command and shortcut reference",
             "- `/status` — Show active worktree, branch, backend, model, instructions & token usage",
             "- `/diff` — Refresh the diff pane and summarize changed files",
+            "- `/export` — Export the active conversation thread as Markdown",
             "- `/clear` — Clear conversation & tool history (keeps Git worktree intact)",
             "",
             "**Keyboard Shortcuts**",
             "- `Enter` send · `Shift+Enter` newline · `Alt+Up/Down` prompt history",
-            "- `Ctrl+O` open repo · `Ctrl+N` new task · `Ctrl+D` diff pane · `Ctrl+J`/`F12` terminal · `Ctrl+,` preferences · `Esc` stop",
+            "- `Ctrl+O` open repo · `Ctrl+N` new task · `Ctrl+F` find in thread · `Ctrl+Shift+F` search all",
+            "- `Ctrl+Shift+E` export Markdown · `Ctrl+D` diff pane · `Ctrl+J`/`F12` terminal · `Ctrl+,` prefs · `Esc` stop",
         ]
         .join("\n"),
         "/diff" => {
@@ -1433,6 +1677,7 @@ mod tests {
                         .send(UiCommand::ResolveToolCall {
                             call_id: request.call_id,
                             approved: approve,
+                            selected_hunks: None,
                         })
                         .await
                         .unwrap();
@@ -1991,5 +2236,179 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn runtime_phase6_partial_hunk_search_and_export() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let repo_tmp = tempfile::tempdir().unwrap();
+        let wt_tmp = tempfile::tempdir().unwrap();
+        init_repo(repo_tmp.path());
+
+        let old_lines: Vec<String> = (1..=20).map(|i| format!("row {i}")).collect();
+        let old = format!("{}\n", old_lines.join("\n"));
+        let mut new_lines = old_lines.clone();
+        new_lines[1] = "row 2 HUNK0".into();
+        new_lines[18] = "row 19 HUNK1".into();
+        let new = format!("{}\n", new_lines.join("\n"));
+
+        fs::write(repo_tmp.path().join("items.txt"), &old).unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(repo_tmp.path())
+            .args(["add", "items.txt"])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(repo_tmp.path())
+            .args(["commit", "-m", "add items"])
+            .output()
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let new_json = serde_json::to_string(&new).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock1).await;
+            let tool_args = format!("{{\"path\":\"items.txt\",\"content\":{new_json}}}");
+            let tool_args_escaped = serde_json::to_string(&tool_args).unwrap();
+            let sse1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                 data: {{\"choices\":[{{\"delta\":{{\"content\":\"Applying two-hunk update to items.txt\"}}}}]}}\n\n\
+                 data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_hunk\",\"function\":{{\"name\":\"apply_patch\",\"arguments\":{tool_args_escaped}}}}}]}}}}]}}\n\n\
+                 data: [DONE]\n\n"
+            );
+            sock1.write_all(sse1.as_bytes()).await.unwrap();
+            let _ = sock1.shutdown().await;
+            drop(sock1);
+
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let body2 = read_http_request(&mut sock2).await;
+            assert!(body2.contains("applied 1/2 hunks"));
+            let sse2 = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Applied only the second hunk.\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            sock2.write_all(sse2.as_bytes()).await.unwrap();
+            let _ = sock2.shutdown().await;
+        });
+
+        let cfg = AppConfig {
+            provider_preset: ProviderPreset::Custom,
+            base_url: format!("http://{addr}/v1"),
+            model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex".into(),
+            default_approval_mode: ApprovalMode::RequireApproval,
+            ..AppConfig::default()
+        };
+        let (cmd_tx, ev_rx) = HarnessRuntime::spawn_with(
+            cfg,
+            Storage::open_in_memory().unwrap(),
+            GitWorktreeManager::new(wt_tmp.path().to_path_buf()),
+            false,
+        );
+
+        cmd_tx
+            .send(UiCommand::OpenRepo {
+                path: repo_tmp.path().to_path_buf(),
+            })
+            .await
+            .unwrap();
+        let task = loop {
+            if let HarnessEvent::WorktreeReady { task } = ev_rx.recv().await.unwrap() {
+                break task;
+            }
+        };
+
+        cmd_tx
+            .send(UiCommand::SendPrompt {
+                task_id: task.id.clone(),
+                content: "Update items.txt".into(),
+                api_key: None,
+            })
+            .await
+            .unwrap();
+
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                HarnessEvent::ToolCallRequested { request } => {
+                    let preview = request.preview_diff.as_deref().expect("preview diff");
+                    let hunks = parse_unified_diff_hunks(preview);
+                    assert_eq!(hunks.len(), 2);
+                    cmd_tx
+                        .send(UiCommand::ResolveToolCall {
+                            call_id: request.call_id,
+                            approved: true,
+                            selected_hunks: Some(vec![1]),
+                        })
+                        .await
+                        .unwrap();
+                }
+                HarnessEvent::TaskCompleted { .. } => break,
+                HarnessEvent::Error { context, message } => {
+                    panic!("unexpected error in {context}: {message}")
+                }
+                _ => {}
+            }
+        }
+        server.await.unwrap();
+
+        let items_after = fs::read_to_string(task.worktree_path.join("items.txt")).unwrap();
+        assert!(items_after.contains("row 2\n"));
+        assert!(!items_after.contains("row 2 HUNK0"));
+        assert!(items_after.contains("row 19 HUNK1\n"));
+
+        // Global search hits persisted message.
+        cmd_tx
+            .send(UiCommand::SearchMessages {
+                query: "second hunk".into(),
+            })
+            .await
+            .unwrap();
+        let hits = loop {
+            if let HarnessEvent::SearchResults { hits, .. } =
+                tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            {
+                break hits;
+            }
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].task_id, task.id);
+
+        // ExportThreadMarkdown includes conversation and tool call summary.
+        cmd_tx
+            .send(UiCommand::ExportThreadMarkdown {
+                task_id: task.id.clone(),
+            })
+            .await
+            .unwrap();
+        let (filename, markdown) = loop {
+            if let HarnessEvent::ThreadMarkdownExported {
+                suggested_filename,
+                markdown,
+                ..
+            } = tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                break (suggested_filename, markdown);
+            }
+        };
+        assert!(filename.ends_with(".md"));
+        assert!(markdown.contains("Applied only the second hunk."));
+        assert!(markdown.contains("applied 1/2 hunks"));
     }
 }

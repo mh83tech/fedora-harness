@@ -36,6 +36,11 @@
     <category>IDE</category>
   </categories>
   <releases>
+    <release version="0.6.0" date="2026-12-26">
+      <description>
+        <p>Phase 6: offline COPR-ready vendored RPM build (.src.rpm and .x86_64.rpm), hunk-level patch approval checkboxes, worktree merge and GitHub PR creation via gh, native Pango Markdown rendering with GtkSourceView 5 syntax-highlighted code cards, in-thread and global search, and Markdown conversation export.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-26">
       <description>
         <p>Phase 5: live streaming tool output, multi-line composer with Shift+Enter and prompt history, local slash commands (/help, /status, /diff, /clear), task rename dialog, live model picker popover, and Fedora 42 SRPM verification in CI.</p>

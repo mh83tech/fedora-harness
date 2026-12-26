@@ -1,11 +1,14 @@
+%global debug_package %{nil}
+
 Name:           fedora-harness
-Version:        0.5.0
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        Native GNOME desktop coding agent for Fedora Linux
 
 License:        MIT
 URL:            https://github.com/mh83tech/fedora-harness
 Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
+Source1:        %{name}-%{version}-vendor.tar.xz
 
 BuildRequires:  cargo
 BuildRequires:  rust >= 1.92
@@ -39,9 +42,18 @@ commands either directly on the host or inside rootless Podman containers.
 
 %prep
 %autosetup
+tar -xf %{SOURCE1}
+mkdir -p .cargo
+cat > .cargo/config.toml <<'EOF'
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+EOF
 
 %build
-cargo build --release --locked -p harness-ui
+cargo build --release --locked --offline -p harness-ui
 
 %install
 install -Dm755 target/release/fedora-harness %{buildroot}%{_bindir}/fedora-harness
@@ -53,7 +65,7 @@ install -Dm644 data/icons/hicolor/scalable/apps/io.github.fedora_harness.FedoraH
   %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.fedora_harness.FedoraHarness.svg
 
 %check
-cargo test --workspace --locked
+cargo test --workspace --locked --offline
 desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.fedora_harness.FedoraHarness.desktop
 appstream-util validate-relax --nonet %{buildroot}%{_datadir}/metainfo/io.github.fedora_harness.FedoraHarness.metainfo.xml
 
@@ -66,6 +78,10 @@ appstream-util validate-relax --nonet %{buildroot}%{_datadir}/metainfo/io.github
 %{_datadir}/icons/hicolor/scalable/apps/io.github.fedora_harness.FedoraHarness.svg
 
 %changelog
+* Sat Dec 26 2026 Fedora Harness Contributors <dev@fedoraproject.org> - 0.6.0-1
+- Phase 6: offline COPR-ready vendored RPM build, hunk-level patch approval,
+  worktree merge and GitHub PR creation, Pango Markdown with GtkSourceView 5
+  code cards, in-thread and global search, and Markdown conversation export
 * Sat Dec 26 2026 Fedora Harness Contributors <dev@fedoraproject.org> - 0.5.0-1
 - Phase 5: live streaming tool output, multi-line TextView composer with history,
   local slash commands (/help, /status, /diff, /clear), task rename, live model

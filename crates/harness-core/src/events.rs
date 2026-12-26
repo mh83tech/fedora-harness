@@ -156,6 +156,17 @@ pub struct ToolCallRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub task_id: String,
+    pub task_title: String,
+    pub branch_name: String,
+    pub message_id: String,
+    pub role: MessageRole,
+    pub snippet: String,
+    pub created_at: String,
+}
+
 /// Typed event stream pushed from `harness-core` to `harness-ui`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -173,6 +184,19 @@ pub enum HarnessEvent {
         task_id: String,
         commit_hash: String,
         message: String,
+    },
+    WorktreeMerged {
+        task_id: String,
+        target_branch: String,
+        merged_branch: String,
+        commit_sha: String,
+        fast_forward: bool,
+    },
+    PullRequestCreated {
+        task_id: String,
+        url: String,
+        branch: String,
+        title: String,
     },
     FileReverted {
         task_id: String,
@@ -207,6 +231,15 @@ pub enum HarnessEvent {
         task_id: String,
         suggested_filename: String,
         patch_text: String,
+    },
+    ThreadMarkdownExported {
+        task_id: String,
+        suggested_filename: String,
+        markdown: String,
+    },
+    SearchResults {
+        query: String,
+        hits: Vec<SearchHit>,
     },
     ToolCallRequested {
         request: ToolCallRequest,
@@ -273,8 +306,23 @@ pub enum UiCommand {
         task_id: String,
         message: String,
     },
+    MergeWorktree {
+        task_id: String,
+    },
+    CreatePullRequest {
+        task_id: String,
+        title: String,
+        body: String,
+        draft: bool,
+    },
     ExportPatch {
         task_id: String,
+    },
+    ExportThreadMarkdown {
+        task_id: String,
+    },
+    SearchMessages {
+        query: String,
     },
     RevertFile {
         task_id: String,
@@ -291,6 +339,7 @@ pub enum UiCommand {
     ResolveToolCall {
         call_id: String,
         approved: bool,
+        selected_hunks: Option<Vec<usize>>,
     },
     SetApprovalMode {
         mode: ApprovalMode,
@@ -351,6 +400,36 @@ mod tests {
                 task_id: "t1".into(),
                 suggested_filename: "fix-bug.patch".into(),
                 patch_text: "diff --git a/x b/x\n".into(),
+            },
+            HarnessEvent::ThreadMarkdownExported {
+                task_id: "t1".into(),
+                suggested_filename: "fix-bug.md".into(),
+                markdown: "# Fix Bug\n".into(),
+            },
+            HarnessEvent::SearchResults {
+                query: "cargo".into(),
+                hits: vec![SearchHit {
+                    task_id: "t1".into(),
+                    task_title: "Fix Bug".into(),
+                    branch_name: "harness/fix-bug".into(),
+                    message_id: "m1".into(),
+                    role: MessageRole::Assistant,
+                    snippet: "Run cargo test --workspace".into(),
+                    created_at: "2026-12-26T00:00:00Z".into(),
+                }],
+            },
+            HarnessEvent::WorktreeMerged {
+                task_id: "t1".into(),
+                target_branch: "main".into(),
+                merged_branch: "harness/fix-bug".into(),
+                commit_sha: "def5678".into(),
+                fast_forward: true,
+            },
+            HarnessEvent::PullRequestCreated {
+                task_id: "t1".into(),
+                url: "https://github.com/mh83tech/fedora-harness/pull/1".into(),
+                branch: "harness/fix-bug".into(),
+                title: "Fix bug".into(),
             },
             HarnessEvent::ToolCallRequested {
                 request: ToolCallRequest {

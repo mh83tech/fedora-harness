@@ -5,8 +5,8 @@ use gtk4::gio;
 use gtk4::prelude::*;
 use gtk4::{self as gtk, Orientation};
 use harness_core::{
-    AppConfig, ExecutionBackend, HarnessEvent, HarnessEventReceiver, RepoSummary, TaskSummary,
-    UiCommand, UiCommandSender,
+    AppConfig, ExecutionBackend, HarnessEvent, HarnessEventReceiver, MessageRole, RepoSummary,
+    SearchHit, TaskSummary, UiCommand, UiCommandSender,
 };
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -19,6 +19,8 @@ use crate::widgets::preferences::{
 };
 use crate::widgets::sidebar::{prompt_new_task, prompt_open_repo, Sidebar};
 use crate::widgets::terminal_drawer::TerminalDrawer;
+
+type SearchResultsTarget = Rc<RefCell<Option<(gtk::ListBox, adw::Dialog)>>>;
 
 struct UiState {
     config: AppConfig,
@@ -53,6 +55,7 @@ impl HarnessWindow {
         }));
         let conn_status_target: ConnStatusTarget = Rc::new(RefCell::new(None));
         let models_target: ModelsListTarget = Rc::new(RefCell::new(None));
+        let search_target: SearchResultsTarget = Rc::new(RefCell::new(None));
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -72,6 +75,11 @@ impl HarnessWindow {
         header.set_title_widget(Some(&window_title));
 
         let menu = gio::Menu::new();
+        menu.append(Some("Search All Threads…"), Some("win.search-all"));
+        menu.append(
+            Some("Export Conversation (.md)"),
+            Some("win.export-markdown"),
+        );
         menu.append(Some("Preferences"), Some("win.preferences"));
         menu.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
         menu.append(Some("About Fedora Harness"), Some("win.about"));
@@ -175,10 +183,14 @@ impl HarnessWindow {
             let tx_com = cmd_tx.clone();
             let tx_rev = cmd_tx.clone();
             let tx_exp = cmd_tx.clone();
+            let tx_mrg = cmd_tx.clone();
+            let tx_pr = cmd_tx.clone();
             let st_ref = Rc::clone(&state);
             let st_com = Rc::clone(&state);
             let st_rev = Rc::clone(&state);
             let st_exp = Rc::clone(&state);
+            let st_mrg = Rc::clone(&state);
+            let st_pr = Rc::clone(&state);
             DiffPane::new(
                 &window,
                 move || {
@@ -202,6 +214,21 @@ impl HarnessWindow {
                 move || {
                     if let Some(tid) = st_exp.borrow().active_task_id.clone() {
                         let _ = tx_exp.try_send(UiCommand::ExportPatch { task_id: tid });
+                    }
+                },
+                move || {
+                    if let Some(tid) = st_mrg.borrow().active_task_id.clone() {
+                        let _ = tx_mrg.try_send(UiCommand::MergeWorktree { task_id: tid });
+                    }
+                },
+                move |title, body, draft| {
+                    if let Some(tid) = st_pr.borrow().active_task_id.clone() {
+                        let _ = tx_pr.try_send(UiCommand::CreatePullRequest {
+                            task_id: tid,
+                            title,
+                            body,
+                            draft,
+                        });
                     }
                 },
             )
@@ -296,8 +323,11 @@ impl HarnessWindow {
             &window,
             &state,
             &cmd_tx,
+            &chat_view,
             &diff_toggle,
             &term_toggle,
+            &toast_overlay,
+            &search_target,
             open_prefs,
             cancel_active,
         );
@@ -316,6 +346,7 @@ impl HarnessWindow {
             let toasts = toast_overlay.clone();
             let conn_target = Rc::clone(&conn_status_target);
             let m_target = Rc::clone(&models_target);
+            let s_target = Rc::clone(&search_target);
 
             gtk::glib::MainContext::default().spawn_local(async move {
                 while let Ok(event) = ev_rx.recv().await {
@@ -333,6 +364,7 @@ impl HarnessWindow {
                         &toasts,
                         &conn_target,
                         &m_target,
+                        &s_target,
                     );
                 }
             });
@@ -351,8 +383,11 @@ fn register_actions(
     window: &adw::ApplicationWindow,
     state: &Rc<RefCell<UiState>>,
     cmd_tx: &UiCommandSender,
+    chat_view: &ChatView,
     diff_toggle: &gtk::ToggleButton,
     term_toggle: &gtk::ToggleButton,
+    toasts: &adw::ToastOverlay,
+    search_target: &SearchResultsTarget,
     open_prefs: impl Fn() + 'static,
     cancel_active: impl Fn() + 'static,
 ) {
@@ -394,6 +429,44 @@ fn register_actions(
     window.add_action(&act_new);
     app.set_accels_for_action("win.new-task", &["<Control>n"]);
 
+    let act_find = gio::SimpleAction::new("find-in-thread", None);
+    {
+        let cv = chat_view.clone();
+        act_find.connect_activate(move |_, _| {
+            cv.open_search();
+        });
+    }
+    window.add_action(&act_find);
+    app.set_accels_for_action("win.find-in-thread", &["<Control>f"]);
+
+    let act_search_all = gio::SimpleAction::new("search-all", None);
+    {
+        let win = window.clone();
+        let tx = cmd_tx.clone();
+        let st_target = Rc::clone(search_target);
+        act_search_all.connect_activate(move |_, _| {
+            present_global_search_dialog(&win, tx.clone(), Rc::clone(&st_target));
+        });
+    }
+    window.add_action(&act_search_all);
+    app.set_accels_for_action("win.search-all", &["<Control><Shift>f"]);
+
+    let act_export_md = gio::SimpleAction::new("export-markdown", None);
+    {
+        let st = Rc::clone(state);
+        let tx = cmd_tx.clone();
+        let toasts_c = toasts.clone();
+        act_export_md.connect_activate(move |_, _| {
+            if let Some(tid) = st.borrow().active_task_id.clone() {
+                let _ = tx.try_send(UiCommand::ExportThreadMarkdown { task_id: tid });
+            } else {
+                toasts_c.add_toast(adw::Toast::new("Select a task thread to export."));
+            }
+        });
+    }
+    window.add_action(&act_export_md);
+    app.set_accels_for_action("win.export-markdown", &["<Control><Shift>e"]);
+
     let act_diff = gio::SimpleAction::new("toggle-diff", None);
     {
         let dt = diff_toggle.clone();
@@ -420,7 +493,16 @@ fn register_actions(
     app.set_accels_for_action("win.preferences", &["<Control>comma"]);
 
     let act_cancel = gio::SimpleAction::new("cancel-stream", None);
-    act_cancel.connect_activate(move |_, _| cancel_active());
+    {
+        let cv = chat_view.clone();
+        act_cancel.connect_activate(move |_, _| {
+            if cv.is_search_open() {
+                cv.close_search();
+            } else {
+                cancel_active();
+            }
+        });
+    }
     window.add_action(&act_cancel);
     app.set_accels_for_action("win.cancel-stream", &["Escape"]);
 
@@ -428,12 +510,15 @@ fn register_actions(
     {
         let win = window.clone();
         act_shortcuts.connect_activate(move |_, _| {
-            let body = "Ctrl+O       Open Git repository\n\
-                        Ctrl+N       New isolated worktree task\n\
-                        Ctrl+D       Toggle unified diff pane\n\
-                        Ctrl+J / F12 Toggle VTE4 terminal drawer\n\
-                        Ctrl+,       Open Preferences\n\
-                        Esc          Cancel active stream";
+            let body = "Ctrl+O         Open Git repository\n\
+                        Ctrl+N         New isolated worktree task\n\
+                        Ctrl+F         Find in active thread\n\
+                        Ctrl+Shift+F   Search across all threads\n\
+                        Ctrl+Shift+E   Export conversation as Markdown\n\
+                        Ctrl+D         Toggle unified diff pane\n\
+                        Ctrl+J / F12   Toggle VTE4 terminal drawer\n\
+                        Ctrl+,         Open Preferences\n\
+                        Esc            Close search or cancel active stream";
             let label = gtk::Label::builder()
                 .label(body)
                 .xalign(0.0)
@@ -489,6 +574,7 @@ fn handle_event(
     toasts: &adw::ToastOverlay,
     conn_status_target: &ConnStatusTarget,
     models_target: &ModelsListTarget,
+    search_target: &SearchResultsTarget,
 ) {
     match event {
         HarnessEvent::StateSnapshot {
@@ -564,6 +650,32 @@ fn handle_event(
                 "Committed {commit_hash}: {short_msg}"
             )));
         }
+        HarnessEvent::WorktreeMerged {
+            target_branch,
+            merged_branch,
+            commit_sha,
+            fast_forward,
+            ..
+        } => {
+            let kind = if fast_forward { " (fast-forward)" } else { "" };
+            toasts.add_toast(adw::Toast::new(&format!(
+                "Merged {merged_branch} into {target_branch} ({commit_sha}){kind}"
+            )));
+        }
+        HarnessEvent::PullRequestCreated { url, .. } => {
+            let toast = adw::Toast::builder()
+                .title(format!("PR created: {url}"))
+                .button_label("Copy URL")
+                .timeout(10)
+                .build();
+            let url_owned = url.clone();
+            toast.connect_button_clicked(move |_| {
+                if let Some(display) = gtk::gdk::Display::default() {
+                    display.clipboard().set_text(&url_owned);
+                }
+            });
+            toasts.add_toast(toast);
+        }
         HarnessEvent::FileReverted { path, .. } => {
             toasts.add_toast(adw::Toast::new(&format!("Reverted {path}")));
         }
@@ -596,6 +708,7 @@ fn handle_event(
             chat_view.load_thread(&messages, &tool_calls);
             chat_view.set_context_file(repo_instructions_file.as_deref());
             chat_view.set_usage(&session_usage);
+            diff_pane.set_task_context(&task.title, &task.branch_name);
             diff_pane.set_diff(&diff);
             terminal_drawer.set_working_directory(&task.worktree_path);
             chat_view.focus_composer();
@@ -628,38 +741,29 @@ fn handle_event(
             patch_text,
             ..
         } => {
-            let dialog = gtk::FileDialog::builder()
-                .title("Export Unified Patch")
-                .initial_name(&suggested_filename)
-                .modal(true)
-                .build();
-            let toasts_c = toasts.clone();
-            dialog.save(Some(window), None::<&gio::Cancellable>, move |res| {
-                if let Ok(file) = res {
-                    let bytes = patch_text.as_bytes().to_vec();
-                    let toast_inner = toasts_c.clone();
-                    let display_name = file
-                        .basename()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_else(|| suggested_filename.clone());
-                    gtk::glib::MainContext::default().spawn_local(async move {
-                        match file
-                            .replace_contents_future(
-                                bytes,
-                                None,
-                                false,
-                                gio::FileCreateFlags::REPLACE_DESTINATION,
-                            )
-                            .await
-                        {
-                            Ok(_) => toast_inner
-                                .add_toast(adw::Toast::new(&format!("Exported {display_name}"))),
-                            Err((_, e)) => toast_inner
-                                .add_toast(adw::Toast::new(&format!("Export failed: {e}"))),
-                        }
-                    });
-                }
-            });
+            save_text_file_dialog(
+                window,
+                toasts,
+                "Export Unified Patch",
+                suggested_filename,
+                patch_text,
+            );
+        }
+        HarnessEvent::ThreadMarkdownExported {
+            suggested_filename,
+            markdown,
+            ..
+        } => {
+            save_text_file_dialog(
+                window,
+                toasts,
+                "Export Conversation Markdown",
+                suggested_filename,
+                markdown,
+            );
+        }
+        HarnessEvent::SearchResults { hits, .. } => {
+            populate_search_results(search_target, cmd_tx, &hits);
         }
         HarnessEvent::ToolCallRequested { request } => {
             if state.borrow().active_task_id.as_deref() == Some(request.task_id.as_str()) {
@@ -828,6 +932,18 @@ fn install_css() {
             background: alpha(@error_color, 0.14);
             color: @error_color;
         }
+        .message-search-match {
+            outline: 1px solid alpha(@accent_color, 0.5);
+        }
+        .message-search-current {
+            outline: 2px solid @accent_color;
+            background: alpha(@accent_bg_color, 0.12);
+        }
+        .hunk-preview {
+            padding: 6px 8px;
+            border-radius: 6px;
+            background: alpha(currentColor, 0.04);
+        }
         "#,
     );
     if let Some(display) = gtk::gdk::Display::default() {
@@ -836,5 +952,190 @@ fn install_css() {
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+    }
+}
+
+fn save_text_file_dialog(
+    window: &adw::ApplicationWindow,
+    toasts: &adw::ToastOverlay,
+    title: &str,
+    suggested_filename: String,
+    contents: String,
+) {
+    let dialog = gtk::FileDialog::builder()
+        .title(title)
+        .initial_name(&suggested_filename)
+        .modal(true)
+        .build();
+    let toasts_c = toasts.clone();
+    dialog.save(Some(window), None::<&gio::Cancellable>, move |res| {
+        if let Ok(file) = res {
+            let bytes = contents.as_bytes().to_vec();
+            let toast_inner = toasts_c.clone();
+            let display_name = file
+                .basename()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| suggested_filename.clone());
+            gtk::glib::MainContext::default().spawn_local(async move {
+                match file
+                    .replace_contents_future(
+                        bytes,
+                        None,
+                        false,
+                        gio::FileCreateFlags::REPLACE_DESTINATION,
+                    )
+                    .await
+                {
+                    Ok(_) => toast_inner
+                        .add_toast(adw::Toast::new(&format!("Exported {display_name}"))),
+                    Err((_, e)) => toast_inner
+                        .add_toast(adw::Toast::new(&format!("Export failed: {e}"))),
+                }
+            });
+        }
+    });
+}
+
+fn present_global_search_dialog(
+    window: &adw::ApplicationWindow,
+    cmd_tx: UiCommandSender,
+    search_target: SearchResultsTarget,
+) {
+    let toolbar = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&adw::WindowTitle::new("Search All Threads", "")));
+    toolbar.add_top_bar(&header);
+
+    let body = gtk::Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(8)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_top(12)
+        .margin_bottom(12)
+        .build();
+
+    let entry = gtk::SearchEntry::builder()
+        .placeholder_text("Search messages across all repositories and tasks…")
+        .build();
+    body.append(&entry);
+
+    let list_box = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    list_box.append(
+        &gtk::Label::builder()
+            .label("Type to search saved conversation history.")
+            .wrap(true)
+            .css_classes(["dim-label", "caption"])
+            .margin_top(16)
+            .margin_bottom(16)
+            .build(),
+    );
+
+    let scroller = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&list_box)
+        .build();
+    body.append(&scroller);
+    toolbar.set_content(Some(&body));
+
+    let dialog = adw::Dialog::builder()
+        .title("Search All Threads")
+        .content_width(520)
+        .content_height(520)
+        .child(&toolbar)
+        .build();
+
+    *search_target.borrow_mut() = Some((list_box.clone(), dialog.clone()));
+    {
+        let st = Rc::clone(&search_target);
+        dialog.connect_closed(move |_| {
+            *st.borrow_mut() = None;
+        });
+    }
+    {
+        let tx = cmd_tx;
+        let lb = list_box;
+        entry.connect_search_changed(move |e| {
+            let query = e.text().to_string();
+            if query.trim().is_empty() {
+                while let Some(child) = lb.first_child() {
+                    lb.remove(&child);
+                }
+                lb.append(
+                    &gtk::Label::builder()
+                        .label("Type to search saved conversation history.")
+                        .wrap(true)
+                        .css_classes(["dim-label", "caption"])
+                        .margin_top(16)
+                        .margin_bottom(16)
+                        .build(),
+                );
+            } else {
+                let _ = tx.try_send(UiCommand::SearchMessages { query });
+            }
+        });
+    }
+
+    dialog.present(Some(window));
+    entry.grab_focus();
+}
+
+fn populate_search_results(
+    search_target: &SearchResultsTarget,
+    cmd_tx: &UiCommandSender,
+    hits: &[SearchHit],
+) {
+    let Some((list_box, dialog)) = search_target.borrow().clone() else {
+        return;
+    };
+    while let Some(child) = list_box.first_child() {
+        list_box.remove(&child);
+    }
+
+    if hits.is_empty() {
+        list_box.append(
+            &gtk::Label::builder()
+                .label("No matching messages.")
+                .css_classes(["dim-label", "caption"])
+                .margin_top(16)
+                .margin_bottom(16)
+                .build(),
+        );
+        return;
+    }
+
+    for hit in hits {
+        let role_label = match hit.role {
+            MessageRole::User => "You",
+            MessageRole::Assistant => "Assistant",
+            MessageRole::System => "System",
+            MessageRole::Tool => "Tool",
+        };
+        let row = adw::ActionRow::builder()
+            .title(format!("{} · {role_label}", hit.task_title))
+            .subtitle(&hit.snippet)
+            .activatable(true)
+            .build();
+        row.add_suffix(
+            &gtk::Label::builder()
+                .label(&hit.branch_name)
+                .css_classes(["caption", "dim-label", "monospace"])
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .build(),
+        );
+        let tx = cmd_tx.clone();
+        let tid = hit.task_id.clone();
+        let dlg = dialog.clone();
+        row.connect_activated(move |_| {
+            let _ = tx.try_send(UiCommand::SelectTask {
+                task_id: tid.clone(),
+            });
+            dlg.close();
+        });
+        list_box.append(&row);
     }
 }

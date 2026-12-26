@@ -42,10 +42,13 @@ No Electron, Tauri, WebKitGTK, or HTML/CSS web wrappers.
 | --- | --- |
 | `Ctrl+O` | Open Git repository |
 | `Ctrl+N` | New isolated worktree task |
+| `Ctrl+F` | Find in active thread |
+| `Ctrl+Shift+F` | Search across all threads |
+| `Ctrl+Shift+E` | Export conversation as Markdown (`.md`) |
 | `Ctrl+D` | Toggle unified diff pane |
 | `Ctrl+J` / `F12` | Toggle embedded `VTE4` terminal drawer |
 | `Ctrl+,` | Open Preferences |
-| `Esc` | Cancel active stream / pending approval waiter |
+| `Esc` | Close search bar or cancel active stream / pending approval |
 | `Enter` / `Shift+Enter` | Send prompt / insert newline in multi-line composer |
 | `Alt+Up` / `Alt+Down` | Cycle sent prompt history |
 
@@ -54,6 +57,7 @@ No Electron, Tauri, WebKitGTK, or HTML/CSS web wrappers.
 - `/help` — Show slash commands and keyboard shortcuts
 - `/status` — Show active repo, task, branch, ahead commits, backend, model, instructions file, and session token usage
 - `/diff` — Refresh the diff pane and summarize changed files
+- `/export` — Export the active conversation thread as Markdown (`.md`)
 - `/clear` — Clear conversation & tool history (keeps the Git worktree intact)
 
 ## Installing to Your GNOME App Grid (Local User Prefix)
@@ -64,14 +68,15 @@ No Electron, Tauri, WebKitGTK, or HTML/CSS web wrappers.
 
 This builds the release binary and installs the executable, `.desktop` file, AppStream metadata, and SVG icon under `~/.local/`.
 
-## Building an SRPM (Fedora / COPR)
+## Building Offline SRPM / Binary RPM (Fedora & COPR)
 
 ```bash
-sudo dnf install -y rpm-build
-./scripts/build-srpm.sh
+sudo dnf install -y rpm-build xz
+./scripts/build-srpm.sh           # builds vendored SRPM for COPR
+./scripts/build-srpm.sh --binary  # also builds offline x86_64 RPM
 ```
 
-This creates a clean `git archive` tarball in `~/rpmbuild/SOURCES/` and generates the source RPM from [packaging/fedora-harness.spec](packaging/fedora-harness.spec).
+This archives the source tree and runs `cargo vendor --locked` to produce `fedora-harness-<version>-vendor.tar.xz` in `~/rpmbuild/SOURCES/` so [packaging/fedora-harness.spec](packaging/fedora-harness.spec) builds completely offline inside Mock/COPR.
 
 ## Architecture
 

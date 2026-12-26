@@ -16,25 +16,35 @@ pub struct DiffPane {
     subtitle: gtk::Label,
     files_box: gtk::FlowBox,
     commit_btn: gtk::MenuButton,
+    merge_btn: gtk::Button,
+    pr_btn: gtk::Button,
     export_btn: gtk::Button,
     revert_btn: gtk::Button,
     copy_btn: gtk::Button,
     summary_state: Rc<RefCell<DiffSummary>>,
     selected_file: Rc<RefCell<Option<String>>>,
+    task_title: Rc<RefCell<String>>,
+    task_branch: Rc<RefCell<String>>,
 }
 
 impl DiffPane {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         window: &adw::ApplicationWindow,
         on_refresh: impl Fn() + 'static,
         on_commit: impl Fn(String) + 'static,
         on_revert_file: impl Fn(String) + 'static,
         on_export_patch: impl Fn() + 'static,
+        on_merge: impl Fn() + 'static,
+        on_create_pr: impl Fn(String, String, bool) + 'static,
     ) -> Self {
         let root = gtk::Box::builder()
             .orientation(Orientation::Vertical)
             .width_request(360)
             .build();
+
+        let task_title = Rc::new(RefCell::new(String::new()));
+        let task_branch = Rc::new(RefCell::new(String::new()));
 
         let header = gtk::Box::builder()
             .orientation(Orientation::Horizontal)
@@ -71,15 +81,6 @@ impl DiffPane {
             .css_classes(["flat"])
             .build();
         header.append(&copy_btn);
-
-        let export_btn = gtk::Button::builder()
-            .icon_name("document-send-symbolic")
-            .tooltip_text("Export branch patch (.patch)")
-            .sensitive(false)
-            .css_classes(["flat"])
-            .build();
-        export_btn.connect_clicked(move |_| on_export_patch());
-        header.append(&export_btn);
 
         let revert_btn = gtk::Button::builder()
             .icon_name("edit-undo-symbolic")
@@ -144,6 +145,175 @@ impl DiffPane {
             });
         }
         header.append(&commit_btn);
+
+        // Branch Actions popover: Merge to Base, Create GitHub PR, Export Patch
+        let branch_menu_box = gtk::Box::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(4)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .width_request(220)
+            .build();
+
+        let merge_btn = gtk::Button::builder()
+            .label("Merge to Base Branch…")
+            .halign(gtk::Align::Fill)
+            .sensitive(false)
+            .css_classes(["flat"])
+            .build();
+        let pr_btn = gtk::Button::builder()
+            .label("Create GitHub PR…")
+            .halign(gtk::Align::Fill)
+            .sensitive(false)
+            .css_classes(["flat"])
+            .build();
+        let export_btn = gtk::Button::builder()
+            .label("Export Patch (.patch)")
+            .halign(gtk::Align::Fill)
+            .sensitive(false)
+            .css_classes(["flat"])
+            .build();
+
+        for b in [&merge_btn, &pr_btn, &export_btn] {
+            if let Some(child) = b.child().and_then(|c| c.downcast::<gtk::Label>().ok()) {
+                child.set_xalign(0.0);
+            }
+            branch_menu_box.append(b);
+        }
+
+        let branch_popover = gtk::Popover::builder().child(&branch_menu_box).build();
+        let branch_actions_btn = gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text("Branch actions: Merge, Create PR, Export Patch")
+            .popover(&branch_popover)
+            .css_classes(["flat"])
+            .build();
+        header.append(&branch_actions_btn);
+
+        {
+            let pop = branch_popover.clone();
+            export_btn.connect_clicked(move |_| {
+                pop.popdown();
+                on_export_patch();
+            });
+        }
+        {
+            let pop = branch_popover.clone();
+            let win = window.clone();
+            let branch_rc = Rc::clone(&task_branch);
+            let on_merge = Rc::new(on_merge);
+            merge_btn.connect_clicked(move |_| {
+                pop.popdown();
+                let branch = branch_rc.borrow().clone();
+                let dialog = adw::AlertDialog::builder()
+                    .heading("Merge to Base Branch?")
+                    .body(format!(
+                        "Merge committed branch '{branch}' into the main repository checkout's active branch?\n\nRequires a clean main checkout; merge conflicts are aborted cleanly."
+                    ))
+                    .default_response("cancel")
+                    .close_response("cancel")
+                    .build();
+                dialog.add_response("cancel", "Cancel");
+                dialog.add_response("merge", "Merge Branch");
+                dialog.set_response_appearance("merge", adw::ResponseAppearance::Suggested);
+                let cb = Rc::clone(&on_merge);
+                dialog.connect_response(None, move |_, resp| {
+                    if resp == "merge" {
+                        cb();
+                    }
+                });
+                dialog.present(Some(&win));
+            });
+        }
+        {
+            let pop = branch_popover.clone();
+            let win = window.clone();
+            let title_rc = Rc::clone(&task_title);
+            let branch_rc = Rc::clone(&task_branch);
+            let on_pr = Rc::new(on_create_pr);
+            pr_btn.connect_clicked(move |_| {
+                pop.popdown();
+                let cur_title = title_rc.borrow().clone();
+                let cur_branch = branch_rc.borrow().clone();
+
+                let form = gtk::Box::builder()
+                    .orientation(Orientation::Vertical)
+                    .spacing(8)
+                    .width_request(360)
+                    .build();
+                let title_entry = gtk::Entry::builder()
+                    .text(&cur_title)
+                    .placeholder_text("Pull request title")
+                    .build();
+                let body_view = gtk::TextView::builder()
+                    .wrap_mode(gtk::WrapMode::WordChar)
+                    .left_margin(6)
+                    .right_margin(6)
+                    .top_margin(6)
+                    .bottom_margin(6)
+                    .build();
+                let body_buf = body_view.buffer();
+                body_buf.set_text(&format!("Changes from Fedora Harness branch `{cur_branch}`."));
+                let body_scroller = gtk::ScrolledWindow::builder()
+                    .min_content_height(96)
+                    .max_content_height(180)
+                    .css_classes(["composer-frame"])
+                    .child(&body_view)
+                    .build();
+                let draft_check = gtk::CheckButton::builder()
+                    .label("Create as draft PR")
+                    .active(false)
+                    .build();
+
+                form.append(
+                    &gtk::Label::builder()
+                        .label("Title")
+                        .xalign(0.0)
+                        .css_classes(["caption", "dim-label"])
+                        .build(),
+                );
+                form.append(&title_entry);
+                form.append(
+                    &gtk::Label::builder()
+                        .label("Description")
+                        .xalign(0.0)
+                        .css_classes(["caption", "dim-label"])
+                        .build(),
+                );
+                form.append(&body_scroller);
+                form.append(&draft_check);
+
+                let dialog = adw::AlertDialog::builder()
+                    .heading("Create GitHub Pull Request")
+                    .body(format!(
+                        "Push '{cur_branch}' to origin and open a PR using the GitHub CLI (gh)."
+                    ))
+                    .extra_child(&form)
+                    .default_response("create")
+                    .close_response("cancel")
+                    .build();
+                dialog.add_response("cancel", "Cancel");
+                dialog.add_response("create", "Create PR");
+                dialog.set_response_appearance("create", adw::ResponseAppearance::Suggested);
+
+                let cb = Rc::clone(&on_pr);
+                let te = title_entry.clone();
+                let bb = body_buf.clone();
+                let dc = draft_check.clone();
+                dialog.connect_response(None, move |_, resp| {
+                    if resp == "create" {
+                        let start = bb.start_iter();
+                        let end = bb.end_iter();
+                        let body = bb.text(&start, &end, false).to_string();
+                        cb(te.text().to_string(), body, dc.is_active());
+                    }
+                });
+                dialog.present(Some(&win));
+                title_entry.grab_focus();
+            });
+        }
 
         let refresh_btn = gtk::Button::builder()
             .icon_name("view-refresh-symbolic")
@@ -251,14 +421,23 @@ impl DiffPane {
             subtitle,
             files_box,
             commit_btn,
+            merge_btn,
+            pr_btn,
             export_btn,
             revert_btn,
             copy_btn,
             summary_state,
             selected_file,
+            task_title,
+            task_branch,
         };
         pane.set_diff(&DiffSummary::default());
         pane
+    }
+
+    pub fn set_task_context(&self, title: &str, branch: &str) {
+        *self.task_title.borrow_mut() = title.to_string();
+        *self.task_branch.borrow_mut() = branch.to_string();
     }
 
     pub fn set_diff(&self, summary: &DiffSummary) {
@@ -290,6 +469,8 @@ impl DiffPane {
             String::new()
         };
 
+        self.merge_btn.set_sensitive(ahead > 0);
+        self.pr_btn.set_sensitive(ahead > 0);
         self.export_btn.set_sensitive(has_dirty || ahead > 0);
 
         if !has_dirty {

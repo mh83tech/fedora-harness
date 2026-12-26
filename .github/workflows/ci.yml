@@ -23,7 +23,7 @@ jobs:
       - name: Install Fedora system dependencies
         run: |
           dnf install -y \
-            git gcc pkgconf-pkg-config podman curl rpm-build \
+            git gcc pkgconf-pkg-config podman curl rpm-build xz \
             desktop-file-utils libappstream-glib \
             gtk4-devel libadwaita-devel gtksourceview5-devel \
             vte291-gtk4-devel libsecret-devel openssl-devel sqlite-devel \
@@ -68,12 +68,14 @@ jobs:
       - name: Build fedora-harness binary
         run: cargo build --workspace
 
-      - name: Build & verify SRPM (Fedora 42)
+      - name: Build & verify offline SRPM and binary RPM (Fedora 42)
         if: matrix.fedora == '42'
         run: |
-          ./scripts/build-srpm.sh
-          ls -lh ~/rpmbuild/SRPMS/fedora-harness-*.src.rpm
+          RPMBUILD_OPTS="--nodeps" ./scripts/build-srpm.sh --binary
+          ls -lh ~/rpmbuild/SRPMS/fedora-harness-*.src.rpm ~/rpmbuild/RPMS/x86_64/fedora-harness-*.rpm
           rpm -qp --info ~/rpmbuild/SRPMS/fedora-harness-*.src.rpm
+          rpm -qp --info ~/rpmbuild/RPMS/x86_64/fedora-harness-*.rpm
+          rpm -qlp ~/rpmbuild/RPMS/x86_64/fedora-harness-*.rpm
 
       - name: Headless GTK4/libadwaita smoke check
         run: |
