@@ -46,6 +46,15 @@ No Electron, Tauri, WebKitGTK, or HTML/CSS web wrappers.
 | `Ctrl+J` / `F12` | Toggle embedded `VTE4` terminal drawer |
 | `Ctrl+,` | Open Preferences |
 | `Esc` | Cancel active stream / pending approval waiter |
+| `Enter` / `Shift+Enter` | Send prompt / insert newline in multi-line composer |
+| `Alt+Up` / `Alt+Down` | Cycle sent prompt history |
+
+### Local Slash Commands
+
+- `/help` — Show slash commands and keyboard shortcuts
+- `/status` — Show active repo, task, branch, ahead commits, backend, model, instructions file, and session token usage
+- `/diff` — Refresh the diff pane and summarize changed files
+- `/clear` — Clear conversation & tool history (keeps the Git worktree intact)
 
 ## Installing to Your GNOME App Grid (Local User Prefix)
 

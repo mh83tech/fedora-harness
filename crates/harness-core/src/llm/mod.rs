@@ -184,6 +184,32 @@ pub async fn test_connection(config: &AppConfig, api_key: Option<String>) -> Con
     }
 }
 
+/// Fetches available model IDs from the configured OpenAI-compatible `/models` endpoint.
+pub async fn fetch_models(
+    config: &AppConfig,
+    api_key: Option<String>,
+) -> Result<Vec<String>, LlmError> {
+    if config.provider_preset == ProviderPreset::Mock {
+        return Ok(vec![config.model.clone()]);
+    }
+    let defaults = config.provider_preset.defaults();
+    let trimmed_key = api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    if defaults.requires_api_key && trimmed_key.is_none() {
+        return Err(LlmError::MissingApiKey(defaults.display_name.to_string()));
+    }
+    let base_url = if config.base_url.trim().is_empty() {
+        defaults.base_url.to_string()
+    } else {
+        config.base_url.trim().to_string()
+    };
+    let client = OpenAiCompatProvider::new(base_url, trimmed_key);
+    let mut models = client.list_models().await?;
+    models.sort();
+    Ok(models)
+}
+
 /// Reads repo-level agent instructions from `AGENTS.md` (preferred) or `CLAUDE.md`.
 /// Content is capped at 16 KiB to avoid overflowing context windows.
 pub fn load_repo_instructions(worktree_path: &Path) -> Option<(String, String)> {

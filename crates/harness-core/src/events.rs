@@ -214,6 +214,14 @@ pub enum HarnessEvent {
     ToolCallResult {
         outcome: ToolCallOutcome,
     },
+    ToolOutputDelta {
+        task_id: String,
+        call_id: String,
+        chunk: String,
+    },
+    ModelsLoaded {
+        models: Vec<String>,
+    },
     DiffUpdated {
         task_id: String,
         diff: DiffSummary,
@@ -248,7 +256,14 @@ pub enum UiCommand {
         title: String,
         base_ref: Option<String>,
     },
+    RenameTask {
+        task_id: String,
+        title: String,
+    },
     SelectTask {
+        task_id: String,
+    },
+    ClearThread {
         task_id: String,
     },
     RemoveTaskWorktree {
@@ -297,6 +312,10 @@ pub enum UiCommand {
         task_id: String,
     },
     TestConnection {
+        config: AppConfig,
+        api_key: Option<String>,
+    },
+    FetchModels {
         config: AppConfig,
         api_key: Option<String>,
     },
@@ -352,6 +371,14 @@ mod tests {
                     success: true,
                     output: "Applied patch".into(),
                 },
+            },
+            HarnessEvent::ToolOutputDelta {
+                task_id: "t1".into(),
+                call_id: "c1".into(),
+                chunk: "running cargo test...\n".into(),
+            },
+            HarnessEvent::ModelsLoaded {
+                models: vec!["accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex".into()],
             },
             HarnessEvent::DiffUpdated {
                 task_id: "t1".into(),

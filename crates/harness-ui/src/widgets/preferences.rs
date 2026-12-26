@@ -12,6 +12,47 @@ use libadwaita::prelude::*;
 use crate::secrets;
 
 pub type ConnStatusTarget = Rc<RefCell<Option<adw::ActionRow>>>;
+pub type ModelsListTarget = Rc<RefCell<Option<(gtk::ListBox, adw::EntryRow, gtk::Popover)>>>;
+
+pub fn populate_models_target(target: &ModelsListTarget, models: &[String]) -> bool {
+    let binding = target.borrow();
+    let Some((list_box, model_row, popover)) = binding.as_ref() else {
+        return false;
+    };
+    while let Some(child) = list_box.first_child() {
+        list_box.remove(&child);
+    }
+    if models.is_empty() {
+        list_box.append(
+            &gtk::Label::builder()
+                .label("No models returned by endpoint.")
+                .margin_top(12)
+                .margin_bottom(12)
+                .css_classes(["dim-label", "caption"])
+                .build(),
+        );
+        return true;
+    }
+    for model_id in models {
+        let btn = gtk::Button::builder()
+            .label(model_id)
+            .css_classes(["flat", "monospace"])
+            .build();
+        if let Some(child) = btn.child().and_then(|c| c.downcast::<gtk::Label>().ok()) {
+            child.set_xalign(0.0);
+            child.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        }
+        let mr = model_row.clone();
+        let pop = popover.clone();
+        let mid = model_id.clone();
+        btn.connect_clicked(move |_| {
+            mr.set_text(&mid);
+            pop.popdown();
+        });
+        list_box.append(&btn);
+    }
+    true
+}
 
 pub fn present_preferences_dialog(
     parent: &adw::ApplicationWindow,
@@ -19,6 +60,7 @@ pub fn present_preferences_dialog(
     active_repo: Option<RepoSummary>,
     cmd_tx: UiCommandSender,
     conn_status_target: ConnStatusTarget,
+    models_target: ModelsListTarget,
 ) {
     let dialog = adw::PreferencesDialog::builder()
         .title("Preferences")
@@ -52,6 +94,53 @@ pub fn present_preferences_dialog(
         .title("Model ID")
         .text(&current_config.model)
         .build();
+
+    // Live model picker popover on Model ID row
+    let models_pop_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .margin_start(8)
+        .margin_end(8)
+        .margin_top(8)
+        .margin_bottom(8)
+        .width_request(340)
+        .build();
+    let fetch_models_btn = gtk::Button::builder()
+        .label("Fetch Models")
+        .css_classes(["suggested-action"])
+        .build();
+    models_pop_box.append(&fetch_models_btn);
+
+    let models_list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .build();
+    models_list.append(
+        &gtk::Label::builder()
+            .label("Click Fetch Models to query GET /models.")
+            .margin_top(12)
+            .margin_bottom(12)
+            .css_classes(["dim-label", "caption"])
+            .build(),
+    );
+    let models_scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .min_content_height(120)
+        .max_content_height(260)
+        .child(&models_list)
+        .build();
+    models_pop_box.append(&models_scroller);
+
+    let models_popover = gtk::Popover::builder().child(&models_pop_box).build();
+    let models_btn = gtk::MenuButton::builder()
+        .label("Models")
+        .tooltip_text("Fetch and pick available models from the endpoint")
+        .valign(Align::Center)
+        .popover(&models_popover)
+        .css_classes(["flat"])
+        .build();
+    model_row.add_suffix(&models_btn);
+    *models_target.borrow_mut() = Some((models_list.clone(), model_row.clone(), models_popover));
 
     let api_key_row = adw::PasswordEntryRow::builder()
         .title("API Key (stored in GNOME Keyring)")
@@ -300,6 +389,60 @@ pub fn present_preferences_dialog(
         });
     }
 
+    {
+        let pr = preset_row.clone();
+        let bu = base_url_row.clone();
+        let mr = model_row.clone();
+        let kr = api_key_row.clone();
+        let ml = models_list.clone();
+        let rr = rounds_row.clone();
+        let tr = timeout_row.clone();
+        let tx = cmd_tx.clone();
+        let base_cfg = current_config.clone();
+        fetch_models_btn.connect_clicked(move |_| {
+            let preset = ProviderPreset::from_index(pr.selected());
+            let cfg = AppConfig {
+                provider_preset: preset,
+                base_url: bu.text().to_string(),
+                model: mr.text().to_string(),
+                default_approval_mode: base_cfg.default_approval_mode,
+                default_podman_image: base_cfg.default_podman_image.clone(),
+                max_tool_rounds: rr.value().round() as usize,
+                command_timeout_secs: tr.value().round() as u64,
+                window_width: base_cfg.window_width,
+                window_height: base_cfg.window_height,
+                show_diff_pane: base_cfg.show_diff_pane,
+                last_task_id: base_cfg.last_task_id.clone(),
+            };
+            while let Some(child) = ml.first_child() {
+                ml.remove(&child);
+            }
+            ml.append(
+                &gtk::Label::builder()
+                    .label("Fetching models…")
+                    .margin_top(12)
+                    .margin_bottom(12)
+                    .css_classes(["dim-label", "caption"])
+                    .build(),
+            );
+            let typed_key = kr.text().to_string();
+            let tx_c = tx.clone();
+            gtk::glib::MainContext::default().spawn_local(async move {
+                let api_key = if !typed_key.trim().is_empty() {
+                    Some(typed_key.trim().to_string())
+                } else if preset.defaults().requires_api_key {
+                    secrets::lookup_api_key(preset.id()).await.ok().flatten()
+                } else {
+                    None
+                };
+                let _ = tx_c.try_send(UiCommand::FetchModels {
+                    config: cfg,
+                    api_key,
+                });
+            });
+        });
+    }
+
     // Apply settings when the dialog closes.
     {
         let tx = cmd_tx;
@@ -313,8 +456,10 @@ pub fn present_preferences_dialog(
         let base_cfg = current_config;
         let repo_id = active_repo.map(|r| r.id);
         let target = conn_status_target;
+        let m_target = models_target;
         dialog.connect_closed(move |_| {
             *target.borrow_mut() = None;
+            *m_target.borrow_mut() = None;
             let preset = ProviderPreset::from_index(pr.selected());
             let new_cfg = AppConfig {
                 provider_preset: preset,

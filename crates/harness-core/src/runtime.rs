@@ -13,8 +13,8 @@ use crate::events::{
     ToolCallOutcome, ToolCallRecord, ToolCallRequest, UiCommand,
 };
 use crate::llm::{
-    load_repo_instructions, provider_from_config, system_prompt_with_instructions, test_connection,
-    LlmMessage, LlmRequest, LlmStreamEvent,
+    fetch_models, load_repo_instructions, provider_from_config, system_prompt_with_instructions,
+    test_connection, LlmMessage, LlmRequest, LlmStreamEvent,
 };
 use crate::storage::Storage;
 use crate::tools::approval::{ApprovalGate, GateDecision};
@@ -116,8 +116,14 @@ async fn run_loop(
             } => {
                 handle_create_task(&state, repo_id, title, base_ref, &ev_tx).await;
             }
+            UiCommand::RenameTask { task_id, title } => {
+                handle_rename_task(&state, &task_id, &title, &ev_tx).await;
+            }
             UiCommand::SelectTask { task_id } => {
                 handle_select_task(&state, &task_id, &ev_tx).await;
+            }
+            UiCommand::ClearThread { task_id } => {
+                handle_clear_thread(&state, &task_id, &ev_tx).await;
             }
             UiCommand::RemoveTaskWorktree { task_id } => {
                 handle_cancel_task(&state, &task_id, &ev_tx, false).await;
@@ -210,6 +216,19 @@ async fn run_loop(
                             model_count: report.model_count,
                         })
                         .await;
+                });
+            }
+            UiCommand::FetchModels { config, api_key } => {
+                let tx = ev_tx.clone();
+                tokio::spawn(async move {
+                    match fetch_models(&config, api_key).await {
+                        Ok(models) => {
+                            let _ = tx.send(HarnessEvent::ModelsLoaded { models }).await;
+                        }
+                        Err(e) => {
+                            send_error(&tx, "fetch_models", e.to_string()).await;
+                        }
+                    }
                 });
             }
             UiCommand::SendPrompt {
@@ -577,6 +596,50 @@ async fn handle_export_patch(
     }
 }
 
+async fn handle_rename_task(
+    state: &Arc<Mutex<SharedState>>,
+    task_id: &str,
+    title: &str,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let clean = title.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let err = state
+        .lock()
+        .ok()
+        .and_then(|s| s.storage.rename_task(task_id, clean).err())
+        .map(|e| e.to_string());
+    if let Some(msg) = err {
+        send_error(ev_tx, "rename_task", msg).await;
+        return;
+    }
+    emit_snapshot(state, ev_tx).await;
+    handle_select_task(state, task_id, ev_tx).await;
+}
+
+async fn handle_clear_thread(
+    state: &Arc<Mutex<SharedState>>,
+    task_id: &str,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    handle_cancel_task(state, task_id, ev_tx, false).await;
+    let err = state
+        .lock()
+        .ok()
+        .and_then(|mut s| {
+            s.session_usage.remove(task_id);
+            s.storage.clear_thread(task_id).err()
+        })
+        .map(|e| e.to_string());
+    if let Some(msg) = err {
+        send_error(ev_tx, "clear_thread", msg).await;
+        return;
+    }
+    handle_select_task(state, task_id, ev_tx).await;
+}
+
 async fn handle_select_task(
     state: &Arc<Mutex<SharedState>>,
     task_id: &str,
@@ -725,6 +788,14 @@ async fn run_agent_turn(
     api_key: Option<String>,
     ev_tx: Sender<HarnessEvent>,
 ) {
+    if let Some(slash) = match user_content.trim() {
+        "/clear" | "/diff" | "/status" | "/help" => Some(user_content.trim().to_string()),
+        _ => None,
+    } {
+        handle_slash_command(&state, &task_id, &slash, &ev_tx).await;
+        return;
+    }
+
     let setup = {
         let s = match state.lock() {
             Ok(g) => g,
@@ -1037,14 +1108,37 @@ async fn run_agent_turn(
                 continue;
             }
 
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+            let fwd_ev_tx = ev_tx.clone();
+            let fwd_tid = task_id.clone();
+            let fwd_cid = tc.id.clone();
+            let forwarder = tokio::spawn(async move {
+                while let Some(chunk) = out_rx.recv().await {
+                    let _ = fwd_ev_tx
+                        .send(HarnessEvent::ToolOutputDelta {
+                            task_id: fwd_tid.clone(),
+                            call_id: fwd_cid.clone(),
+                            chunk,
+                        })
+                        .await;
+                }
+            });
+
             let exec_res = ToolExecutor::execute(
                 &task.worktree_path,
                 &backend,
                 &tc.function.name,
                 &parsed_args,
                 config.command_timeout_secs,
+                if tc.function.name == "run_command" {
+                    Some(out_tx)
+                } else {
+                    drop(out_tx);
+                    None
+                },
             )
             .await;
+            let _ = forwarder.await;
 
             let (success, output) = match exec_res {
                 Ok(out) => (true, out),
@@ -1085,6 +1179,140 @@ async fn run_agent_turn(
     }
 
     let _ = ev_tx.send(HarnessEvent::TaskCompleted { task_id }).await;
+}
+
+async fn handle_slash_command(
+    state: &Arc<Mutex<SharedState>>,
+    task_id: &str,
+    slash: &str,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    if slash == "/clear" {
+        handle_clear_thread(state, task_id, ev_tx).await;
+        let _ = ev_tx
+            .send(HarnessEvent::TaskCompleted {
+                task_id: task_id.to_string(),
+            })
+            .await;
+        return;
+    }
+
+    let reply = match slash {
+        "/help" => [
+            "**Local Slash Commands**",
+            "- `/help` — Show this command and shortcut reference",
+            "- `/status` — Show active worktree, branch, backend, model, instructions & token usage",
+            "- `/diff` — Refresh the diff pane and summarize changed files",
+            "- `/clear` — Clear conversation & tool history (keeps Git worktree intact)",
+            "",
+            "**Keyboard Shortcuts**",
+            "- `Enter` send · `Shift+Enter` newline · `Alt+Up/Down` prompt history",
+            "- `Ctrl+O` open repo · `Ctrl+N` new task · `Ctrl+D` diff pane · `Ctrl+J`/`F12` terminal · `Ctrl+,` preferences · `Esc` stop",
+        ]
+        .join("\n"),
+        "/diff" => {
+            emit_diff(state, task_id, ev_tx).await;
+            let info = state.lock().ok().and_then(|s| {
+                let task = s.storage.get_task(task_id).ok().flatten()?;
+                let repo = s.storage.get_repo(&task.repo_id).ok().flatten();
+                let diff = match &repo {
+                    Some(r) => s
+                        .worktrees
+                        .diff_summary_for_repo(&r.root_path, &task.worktree_path)
+                        .unwrap_or_default(),
+                    None => s
+                        .worktrees
+                        .diff_summary(&task.worktree_path)
+                        .unwrap_or_default(),
+                };
+                Some(diff)
+            });
+            match info {
+                Some(d) if d.files.is_empty() && d.branch_status.ahead_commits == 0 => {
+                    "Working tree is clean with 0 commits ahead.".to_string()
+                }
+                Some(d) => {
+                    let mut lines = vec![format!(
+                        "**Diff Summary:** {} file(s) changed (+{} -{}), {} commit(s) ahead",
+                        d.files.len(),
+                        d.total_additions,
+                        d.total_deletions,
+                        d.branch_status.ahead_commits
+                    )];
+                    for f in d.files {
+                        let tag = if f.is_untracked { " (new)" } else { "" };
+                        lines.push(format!("- `{}`{tag} (+{} -{})", f.path, f.additions, f.deletions));
+                    }
+                    lines.join("\n")
+                }
+                None => "No active task found.".to_string(),
+            }
+        }
+        "/status" => {
+            let info = state.lock().ok().and_then(|s| {
+                let task = s.storage.get_task(task_id).ok().flatten()?;
+                let repo = s.storage.get_repo(&task.repo_id).ok().flatten()?;
+                let usage = s.session_usage.get(task_id).cloned().unwrap_or_default();
+                let ctx = load_repo_instructions(&task.worktree_path)
+                    .map(|(n, _)| n)
+                    .unwrap_or_else(|| "none".to_string());
+                let branch = s
+                    .worktrees
+                    .branch_status(&repo.root_path, &task.worktree_path);
+                Some(format!(
+                    "**Session Status**\n\
+                     - **Repo:** `{}` (`{}`)\n\
+                     - **Task:** {}\n\
+                     - **Branch:** `{}` ({} commit(s) ahead)\n\
+                     - **Worktree:** `{}`\n\
+                     - **Backend:** {}\n\
+                     - **Policy:** {}\n\
+                     - **Provider / Model:** {} · `{}`\n\
+                     - **Instructions:** `{ctx}`\n\
+                     - **Session Usage:** {} tokens (prompt {}, completion {})",
+                    repo.name,
+                    repo.root_path.display(),
+                    task.title,
+                    task.branch_name,
+                    branch.ahead_commits,
+                    task.worktree_path.display(),
+                    repo.backend.short_label(),
+                    s.gate.mode().display_name(),
+                    s.config.provider_preset.display_name(),
+                    s.config.model,
+                    usage.total_tokens,
+                    usage.prompt_tokens,
+                    usage.completion_tokens
+                ))
+            });
+            info.unwrap_or_else(|| "No active task found.".to_string())
+        }
+        _ => return,
+    };
+
+    let msg_id = uuid::Uuid::new_v4().to_string();
+    if let Ok(s) = state.lock() {
+        let _ = s.storage.upsert_message(&ChatMessage {
+            id: msg_id.clone(),
+            task_id: task_id.to_string(),
+            role: MessageRole::Assistant,
+            content: reply.clone(),
+            reasoning_content: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        });
+    }
+    let _ = ev_tx
+        .send(HarnessEvent::TextDelta {
+            task_id: task_id.to_string(),
+            message_id: msg_id,
+            delta: reply,
+        })
+        .await;
+    let _ = ev_tx
+        .send(HarnessEvent::TaskCompleted {
+            task_id: task_id.to_string(),
+        })
+        .await;
 }
 
 async fn send_error(ev_tx: &Sender<HarnessEvent>, context: &str, message: impl Into<String>) {
@@ -1643,5 +1871,125 @@ mod tests {
         };
         assert!(filename.ends_with(".patch"));
         assert!(patch_text.contains("HARNESS_NOTES.md"));
+    }
+
+    #[tokio::test]
+    async fn runtime_phase5_slash_commands_rename_clear_and_models() {
+        let repo_tmp = tempfile::tempdir().unwrap();
+        let wt_tmp = tempfile::tempdir().unwrap();
+        init_repo(repo_tmp.path());
+
+        let cfg = AppConfig {
+            provider_preset: ProviderPreset::Mock,
+            ..AppConfig::default()
+        };
+        let (cmd_tx, ev_rx) = HarnessRuntime::spawn_with(
+            cfg.clone(),
+            Storage::open_in_memory().unwrap(),
+            GitWorktreeManager::new(wt_tmp.path().to_path_buf()),
+            false,
+        );
+
+        cmd_tx
+            .send(UiCommand::OpenRepo {
+                path: repo_tmp.path().to_path_buf(),
+            })
+            .await
+            .unwrap();
+        let task_id = loop {
+            if let HarnessEvent::WorktreeReady { task } = ev_rx.recv().await.unwrap() {
+                break task.id;
+            }
+        };
+
+        // RenameTask
+        cmd_tx
+            .send(UiCommand::RenameTask {
+                task_id: task_id.clone(),
+                title: "Phase 5 Polish".into(),
+            })
+            .await
+            .unwrap();
+        loop {
+            if let HarnessEvent::ThreadLoaded { task, .. } =
+                tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            {
+                if task.title == "Phase 5 Polish" {
+                    break;
+                }
+            }
+        }
+
+        // /status slash command runs locally with zero LLM calls
+        cmd_tx
+            .send(UiCommand::SendPrompt {
+                task_id: task_id.clone(),
+                content: "/status".into(),
+                api_key: None,
+            })
+            .await
+            .unwrap();
+        let mut status_out = String::new();
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                HarnessEvent::TextDelta { delta, .. } => status_out.push_str(&delta),
+                HarnessEvent::TaskCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(status_out.contains("Phase 5 Polish"));
+        assert!(status_out.contains("Session Status"));
+
+        // /clear empties thread messages while keeping the task alive
+        cmd_tx
+            .send(UiCommand::SendPrompt {
+                task_id: task_id.clone(),
+                content: "/clear".into(),
+                api_key: None,
+            })
+            .await
+            .unwrap();
+        let mut cleared_empty = false;
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                HarnessEvent::ThreadLoaded { messages, .. } => {
+                    cleared_empty = messages.is_empty();
+                }
+                HarnessEvent::TaskCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(cleared_empty);
+
+        // FetchModels on Mock returns the active model
+        cmd_tx
+            .send(UiCommand::FetchModels {
+                config: cfg.clone(),
+                api_key: None,
+            })
+            .await
+            .unwrap();
+        loop {
+            if let HarnessEvent::ModelsLoaded { models } =
+                tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            {
+                assert_eq!(models, vec![cfg.model.clone()]);
+                break;
+            }
+        }
     }
 }

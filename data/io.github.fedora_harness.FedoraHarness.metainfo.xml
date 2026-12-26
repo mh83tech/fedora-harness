@@ -36,6 +36,11 @@
     <category>IDE</category>
   </categories>
   <releases>
+    <release version="0.5.0" date="2026-12-26">
+      <description>
+        <p>Phase 5: live streaming tool output, multi-line composer with Shift+Enter and prompt history, local slash commands (/help, /status, /diff, /clear), task rename dialog, live model picker popover, and Fedora 42 SRPM verification in CI.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-26">
       <description>
         <p>Phase 4: AGENTS.md/CLAUDE.md context injection, live token usage telemetry, branch ahead-commit status and .patch export, command timeouts, sidebar search and repo untrack, persistent window layout, Agent Limits preferences, local installer script, and Fedora 41+42 CI matrix.</p>

@@ -275,6 +275,23 @@ impl Sidebar {
                 }
                 row_box.append(&select_btn);
 
+                let rename_btn = gtk::Button::builder()
+                    .icon_name("document-edit-symbolic")
+                    .tooltip_text("Rename task")
+                    .valign(Align::Center)
+                    .css_classes(["flat", "circular"])
+                    .build();
+                {
+                    let win = self.window.clone();
+                    let tx = self.cmd_tx.clone();
+                    let tid = task.id.clone();
+                    let cur_title = task.title.clone();
+                    rename_btn.connect_clicked(move |_| {
+                        prompt_rename_task(&win, tid.clone(), &cur_title, tx.clone());
+                    });
+                }
+                row_box.append(&rename_btn);
+
                 let rm_btn = gtk::Button::builder()
                     .icon_name("user-trash-symbolic")
                     .tooltip_text("Remove worktree & task")
@@ -400,6 +417,62 @@ pub fn prompt_new_task(
                 title,
                 base_ref: None,
             });
+        }
+    });
+
+    dialog.present(Some(win));
+    entry.grab_focus();
+    entry.select_region(0, -1);
+}
+
+fn prompt_rename_task(
+    win: &adw::ApplicationWindow,
+    task_id: String,
+    current_title: &str,
+    cmd_tx: UiCommandSender,
+) {
+    let entry = gtk::Entry::builder()
+        .text(current_title)
+        .placeholder_text("Task name")
+        .build();
+
+    let dialog = adw::AlertDialog::builder()
+        .heading("Rename Task")
+        .body("Update the display title for this task thread.")
+        .extra_child(&entry)
+        .default_response("rename")
+        .close_response("cancel")
+        .build();
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("rename", "Rename");
+    dialog.set_response_appearance("rename", adw::ResponseAppearance::Suggested);
+
+    {
+        let dlg = dialog.clone();
+        let tx = cmd_tx.clone();
+        let tid = task_id.clone();
+        entry.connect_activate(move |e| {
+            let title = e.text().to_string();
+            if !title.trim().is_empty() {
+                let _ = tx.try_send(UiCommand::RenameTask {
+                    task_id: tid.clone(),
+                    title,
+                });
+            }
+            dlg.force_close();
+        });
+    }
+
+    let entry_c = entry.clone();
+    dialog.connect_response(None, move |_, resp| {
+        if resp == "rename" {
+            let title = entry_c.text().to_string();
+            if !title.trim().is_empty() {
+                let _ = cmd_tx.try_send(UiCommand::RenameTask {
+                    task_id: task_id.clone(),
+                    title,
+                });
+            }
         }
     });
 

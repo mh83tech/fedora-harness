@@ -1,5 +1,5 @@
 Name:           fedora-harness
-Version:        0.4.0
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        Native GNOME desktop coding agent for Fedora Linux
 
@@ -66,6 +66,10 @@ appstream-util validate-relax --nonet %{buildroot}%{_datadir}/metainfo/io.github
 %{_datadir}/icons/hicolor/scalable/apps/io.github.fedora_harness.FedoraHarness.svg
 
 %changelog
+* Sat Dec 26 2026 Fedora Harness Contributors <dev@fedoraproject.org> - 0.5.0-1
+- Phase 5: live streaming tool output, multi-line TextView composer with history,
+  local slash commands (/help, /status, /diff, /clear), task rename, live model
+  picker popover, Node 24 CI actions, and Fedora 42 SRPM verification
 * Sat Dec 26 2026 Fedora Harness Contributors <dev@fedoraproject.org> - 0.4.0-1
 - Phase 4: AGENTS.md/CLAUDE.md context injection, token usage telemetry, branch
   ahead-commit count and .patch export, command timeouts, sidebar search and

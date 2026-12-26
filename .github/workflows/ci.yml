@@ -18,12 +18,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Fedora system dependencies
         run: |
           dnf install -y \
-            git gcc pkgconf-pkg-config podman curl \
+            git gcc pkgconf-pkg-config podman curl rpm-build \
             desktop-file-utils libappstream-glib \
             gtk4-devel libadwaita-devel gtksourceview5-devel \
             vte291-gtk4-devel libsecret-devel openssl-devel sqlite-devel \
@@ -39,7 +39,7 @@ jobs:
           "$HOME/.cargo/bin/cargo" --version
 
       - name: Cache Cargo registry and target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -67,6 +67,13 @@ jobs:
 
       - name: Build fedora-harness binary
         run: cargo build --workspace
+
+      - name: Build & verify SRPM (Fedora 42)
+        if: matrix.fedora == '42'
+        run: |
+          ./scripts/build-srpm.sh
+          ls -lh ~/rpmbuild/SRPMS/fedora-harness-*.src.rpm
+          rpm -qp --info ~/rpmbuild/SRPMS/fedora-harness-*.src.rpm
 
       - name: Headless GTK4/libadwaita smoke check
         run: |

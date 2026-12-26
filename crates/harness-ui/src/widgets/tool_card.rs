@@ -209,6 +209,31 @@ impl ToolCard {
         }
     }
 
+    pub fn append_output_chunk(&self, chunk: &str) {
+        const MAX_PREVIEW_BYTES: usize = 32 * 1024;
+        self.status_badge.set_label("Running");
+        self.status_badge
+            .set_css_classes(&["caption", "status-pill", "status-pending"]);
+
+        let mut text = self.output_label.text().to_string();
+        if text.len() < MAX_PREVIEW_BYTES {
+            let remaining = MAX_PREVIEW_BYTES - text.len();
+            if chunk.len() > remaining {
+                let mut end = remaining;
+                while end > 0 && !chunk.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.push_str(&chunk[..end]);
+                text.push_str("\n…[live preview capped at 32 KiB]");
+            } else {
+                text.push_str(chunk);
+            }
+            self.output_label.set_label(&text);
+        }
+        self.output_expander.set_visible(true);
+        self.output_expander.set_expanded(true);
+    }
+
     pub fn apply_outcome(&self, outcome: &ToolCallOutcome) {
         self.accept_btn.set_sensitive(false);
         self.reject_btn.set_sensitive(false);

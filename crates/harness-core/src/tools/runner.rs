@@ -1,11 +1,17 @@
 use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+use tokio::sync::mpsc;
 
 use crate::config::ExecutionBackend;
+
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+const STREAM_CHUNK_BYTES: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum RunnerError {
@@ -52,6 +58,7 @@ pub trait CommandRunner: Send + Sync {
         worktree: &Path,
         command: &str,
         timeout_secs: u64,
+        output_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> Result<CommandOutput, RunnerError>;
 }
 
@@ -64,21 +71,11 @@ impl CommandRunner for HostRunner {
         worktree: &Path,
         command: &str,
         timeout_secs: u64,
+        output_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> Result<CommandOutput, RunnerError> {
-        let effective = timeout_secs.clamp(1, 3600);
         let mut cmd = Command::new("sh");
-        cmd.arg("-lc")
-            .arg(command)
-            .current_dir(worktree)
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(effective), cmd.output())
-            .await
-            .map_err(|_| RunnerError::TimedOut(effective))??;
-        Ok(CommandOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        })
+        cmd.arg("-lc").arg(command).current_dir(worktree);
+        spawn_and_stream(cmd, timeout_secs, output_tx, false).await
     }
 }
 
@@ -111,21 +108,103 @@ impl CommandRunner for PodmanRunner {
         worktree: &Path,
         command: &str,
         timeout_secs: u64,
+        output_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> Result<CommandOutput, RunnerError> {
-        let effective = timeout_secs.clamp(1, 3600);
         let args = build_podman_args(worktree, &self.image, command);
         let mut cmd = Command::new("podman");
-        cmd.args(&args).kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(effective), cmd.output())
-            .await
-            .map_err(|_| RunnerError::TimedOut(effective))?
-            .map_err(|e| RunnerError::PodmanUnavailable(e.to_string()))?;
-        Ok(CommandOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        })
+        cmd.args(&args);
+        spawn_and_stream(cmd, timeout_secs, output_tx, true).await
     }
+}
+
+async fn spawn_and_stream(
+    mut cmd: Command,
+    timeout_secs: u64,
+    output_tx: Option<mpsc::UnboundedSender<String>>,
+    is_podman: bool,
+) -> Result<CommandOutput, RunnerError> {
+    let effective = timeout_secs.clamp(1, 3600);
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        if is_podman {
+            RunnerError::PodmanUnavailable(e.to_string())
+        } else {
+            RunnerError::Io(e)
+        }
+    })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_tx = output_tx.clone();
+    let err_tx = output_tx;
+
+    let work = async {
+        let stdout_task = async move {
+            match stdout_pipe {
+                Some(pipe) => drain_pipe(pipe, out_tx).await,
+                None => String::new(),
+            }
+        };
+        let stderr_task = async move {
+            match stderr_pipe {
+                Some(pipe) => drain_pipe(pipe, err_tx).await,
+                None => String::new(),
+            }
+        };
+        let (stdout, stderr, status) = tokio::join!(stdout_task, stderr_task, child.wait());
+        let exit_code = status?.code().unwrap_or(-1);
+        Ok::<CommandOutput, std::io::Error>(CommandOutput {
+            exit_code,
+            stdout,
+            stderr,
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(effective), work)
+        .await
+        .map_err(|_| RunnerError::TimedOut(effective))?
+        .map_err(RunnerError::Io)
+}
+
+async fn drain_pipe<R: AsyncRead + Unpin>(
+    mut reader: R,
+    tx: Option<mpsc::UnboundedSender<String>>,
+) -> String {
+    let mut buf = [0u8; STREAM_CHUNK_BYTES];
+    let mut collected = String::new();
+    let mut truncated = false;
+
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(ref sender) = tx {
+                    let _ = sender.send(chunk.clone());
+                }
+                if !truncated {
+                    if collected.len() + chunk.len() > MAX_TOOL_OUTPUT_BYTES {
+                        let remaining = MAX_TOOL_OUTPUT_BYTES.saturating_sub(collected.len());
+                        let mut end = remaining.min(chunk.len());
+                        while end > 0 && !chunk.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        collected.push_str(&chunk[..end]);
+                        collected.push_str("\n...[output truncated at 256 KiB]");
+                        truncated = true;
+                    } else {
+                        collected.push_str(&chunk);
+                    }
+                }
+            }
+        }
+    }
+
+    collected
 }
 
 pub fn runner_for_backend(backend: &ExecutionBackend) -> Box<dyn CommandRunner> {
@@ -160,7 +239,10 @@ mod tests {
     async fn host_runner_executes_in_worktree() {
         let tmp = tempfile::tempdir().unwrap();
         let runner = HostRunner;
-        let out = runner.run(tmp.path(), "printf 'fedora-ok'", 15).await.unwrap();
+        let out = runner
+            .run(tmp.path(), "printf 'fedora-ok'", 15, None)
+            .await
+            .unwrap();
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout, "fedora-ok");
     }
@@ -169,7 +251,33 @@ mod tests {
     async fn host_runner_enforces_timeout() {
         let tmp = tempfile::tempdir().unwrap();
         let runner = HostRunner;
-        let err = runner.run(tmp.path(), "sleep 5", 1).await.unwrap_err();
+        let err = runner
+            .run(tmp.path(), "sleep 5", 1, None)
+            .await
+            .unwrap_err();
         assert!(matches!(err, RunnerError::TimedOut(1)));
+    }
+
+    #[tokio::test]
+    async fn host_runner_streams_incremental_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = HostRunner;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let out = runner
+            .run(
+                tmp.path(),
+                "printf 'line1\\n'; sleep 0.05; printf 'line2\\n'",
+                15,
+                Some(tx),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        let mut streamed = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            streamed.push_str(&chunk);
+        }
+        assert!(streamed.contains("line1"));
+        assert!(streamed.contains("line2"));
     }
 }

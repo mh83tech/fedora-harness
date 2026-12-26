@@ -107,21 +107,25 @@ xvfb-run -a env G_DEBUG=fatal-criticals RUST_LOG=info timeout 5s ./target/debug/
 
 ## Desktop, Packaging & CI Assets
 
-- `.github/workflows/ci.yml` — Real `registry.fedoraproject.org/fedora:41` + `fedora:42` matrix CI with Cargo caching (`dnf`, `pkg-config`, `desktop-file-validate`, `appstream-util`, `clippy`, `test`, `build`, `xvfb-run` smoke check)
+- `.github/workflows/ci.yml` — Real `registry.fedoraproject.org/fedora:41` + `fedora:42` matrix CI with `actions/checkout@v7`, `actions/cache@v6`, `dnf`, `pkg-config`, `desktop-file-validate`, `appstream-util`, `clippy`, `test`, `build`, Fedora 42 SRPM verification (`scripts/build-srpm.sh` + `rpm -qp --info`), and `xvfb-run` smoke check
 - `data/io.github.fedora_harness.FedoraHarness.desktop`
-- `data/io.github.fedora_harness.FedoraHarness.metainfo.xml` (`0.4.0`)
+- `data/io.github.fedora_harness.FedoraHarness.metainfo.xml` (`0.5.0`)
 - `data/icons/hicolor/scalable/apps/io.github.fedora_harness.FedoraHarness.svg`
-- `packaging/fedora-harness.spec` (`0.4.0`, Rust >= 1.92)
+- `packaging/fedora-harness.spec` (`0.5.0`, Rust >= 1.92)
 - `scripts/install-local.sh` — Builds release binary and installs into `~/.local/`
 - `scripts/build-srpm.sh` — Builds an SRPM via `git archive` + `rpmbuild -bs`
 - `LICENSE` (MIT) & `README.md`
 
-## Phase 3 & 4 Core/UI Additions
+## Phase 3–5 Core/UI Additions
 
 - Read-only `list_dir` tool (safe worktree containment, capped at 200 entries)
 - Automatic `AGENTS.md` (preferred) / `CLAUDE.md` injection (16 KiB cap) + composer context badge
 - Live SSE `usage` parsing + `UsageUpdated` telemetry pill
 - Configurable `AppConfig::max_tool_rounds` (default `8`) & `command_timeout_secs` (default `120`, enforced with `kill_on_drop(true)`)
+- Live streaming `run_command` output (`ToolOutputDelta`, 4 KiB chunks, 256 KiB buffer cap, 32 KiB UI preview cap)
+- Multi-line `GtkTextView` composer (`Enter` send, `Shift+Enter` newline, `Alt+Up/Down` prompt history)
+- Exact local slash commands: `/help`, `/status`, `/diff`, `/clear`
+- Task rename (`AdwAlertDialog` -> `UiCommand::RenameTask`) and live model picker popover (`UiCommand::FetchModels` / `HarnessEvent::ModelsLoaded`)
 - Persistent window geometry, diff-pane visibility, and `last_task_id`
 - `GitWorktreeManager::revert_file`, `extract_file_diff`, `branch_status` (ahead commits), and `export_branch_patch` (`.patch` export via `GtkFileDialog::save` + async `replace_contents_future`)
 - Sidebar `GtkSearchEntry` live filter & `RemoveRepo` (untracks without deleting files)

@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use gtk4::gdk::{Key, ModifierType};
 use gtk4::prelude::*;
 use gtk4::{self as gtk, Align, Orientation};
 use harness_core::{
@@ -25,7 +26,8 @@ pub struct ChatView {
     pub root: gtk::Box,
     scroller: gtk::ScrolledWindow,
     messages_box: gtk::Box,
-    entry: gtk::Entry,
+    text_view: gtk::TextView,
+    text_buffer: gtk::TextBuffer,
     send_btn: gtk::Button,
     stop_btn: gtk::Button,
     approval_dropdown: gtk::DropDown,
@@ -45,6 +47,9 @@ impl ChatView {
         on_cancel: impl Fn() + 'static,
     ) -> Self {
         let on_send = Rc::new(on_send);
+        let prompt_history: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let history_idx: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
+
         let root = gtk::Box::builder()
             .orientation(Orientation::Vertical)
             .hexpand(true)
@@ -82,17 +87,122 @@ impl ChatView {
         let input_row = gtk::Box::builder()
             .orientation(Orientation::Horizontal)
             .spacing(8)
+            .valign(Align::End)
             .build();
 
-        let entry = gtk::Entry::builder()
-            .placeholder_text("Ask Fedora Harness to inspect, patch, or run tests…")
+        let text_view = gtk::TextView::builder()
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .accepts_tab(false)
+            .left_margin(10)
+            .right_margin(10)
+            .top_margin(8)
+            .bottom_margin(8)
             .hexpand(true)
             .build();
+        let text_buffer = text_view.buffer();
+
+        let placeholder = gtk::Label::builder()
+            .label("Ask Fedora Harness… (Enter to send, Shift+Enter for newline, /help for commands)")
+            .xalign(0.0)
+            .valign(Align::Start)
+            .margin_start(12)
+            .margin_top(9)
+            .css_classes(["dim-label"])
+            .can_target(false)
+            .build();
+
+        {
+            let ph = placeholder.clone();
+            text_buffer.connect_changed(move |buf| {
+                let empty = buf.char_count() == 0;
+                ph.set_visible(empty);
+            });
+        }
+
+        let tv_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .min_content_height(44)
+            .max_content_height(140)
+            .propagate_natural_height(true)
+            .hexpand(true)
+            .css_classes(["composer-frame"])
+            .child(&text_view)
+            .build();
+
+        let overlay = gtk::Overlay::builder()
+            .hexpand(true)
+            .child(&tv_scroller)
+            .build();
+        overlay.add_overlay(&placeholder);
+
+        let submit_prompt = {
+            let buf = text_buffer.clone();
+            let cb = Rc::clone(&on_send);
+            let hist = Rc::clone(&prompt_history);
+            let hidx = Rc::clone(&history_idx);
+            Rc::new(move || {
+                let start = buf.start_iter();
+                let end = buf.end_iter();
+                let text = buf.text(&start, &end, false).to_string();
+                if !text.trim().is_empty() {
+                    hist.borrow_mut().push(text.clone());
+                    *hidx.borrow_mut() = None;
+                    buf.set_text("");
+                    cb(text);
+                }
+            })
+        };
+
+        let key_ctrl = gtk::EventControllerKey::new();
+        {
+            let submit = Rc::clone(&submit_prompt);
+            let buf = text_buffer.clone();
+            let hist = Rc::clone(&prompt_history);
+            let hidx = Rc::clone(&history_idx);
+            key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+                if (key == Key::Return || key == Key::KP_Enter)
+                    && !mods.contains(ModifierType::SHIFT_MASK)
+                {
+                    submit();
+                    return gtk::glib::Propagation::Stop;
+                }
+                if mods.contains(ModifierType::ALT_MASK) && key == Key::Up {
+                    let h = hist.borrow();
+                    if !h.is_empty() {
+                        let next_idx = match *hidx.borrow() {
+                            None => h.len() - 1,
+                            Some(i) => i.saturating_sub(1),
+                        };
+                        *hidx.borrow_mut() = Some(next_idx);
+                        buf.set_text(&h[next_idx]);
+                    }
+                    return gtk::glib::Propagation::Stop;
+                }
+                if mods.contains(ModifierType::ALT_MASK) && key == Key::Down {
+                    let h = hist.borrow();
+                    let next = match *hidx.borrow() {
+                        None => None,
+                        Some(i) if i + 1 < h.len() => Some(i + 1),
+                        Some(_) => None,
+                    };
+                    *hidx.borrow_mut() = next;
+                    match next {
+                        Some(i) => buf.set_text(&h[i]),
+                        None => buf.set_text(""),
+                    }
+                    return gtk::glib::Propagation::Stop;
+                }
+                gtk::glib::Propagation::Proceed
+            });
+        }
+        text_view.add_controller(key_ctrl);
 
         let stop_btn = gtk::Button::builder()
             .label("Stop")
             .tooltip_text("Cancel active stream (Esc)")
             .css_classes(["destructive-action"])
+            .valign(Align::End)
             .visible(false)
             .build();
         stop_btn.connect_clicked(move |_| on_cancel());
@@ -100,31 +210,14 @@ impl ChatView {
         let send_btn = gtk::Button::builder()
             .label("Send")
             .css_classes(["suggested-action"])
+            .valign(Align::End)
             .build();
-
         {
-            let e = entry.clone();
-            let cb = Rc::clone(&on_send);
-            send_btn.connect_clicked(move |_| {
-                let text = e.text().to_string();
-                if !text.trim().is_empty() {
-                    e.set_text("");
-                    cb(text);
-                }
-            });
-        }
-        {
-            let cb = Rc::clone(&on_send);
-            entry.connect_activate(move |e| {
-                let text = e.text().to_string();
-                if !text.trim().is_empty() {
-                    e.set_text("");
-                    cb(text);
-                }
-            });
+            let submit = Rc::clone(&submit_prompt);
+            send_btn.connect_clicked(move |_| submit());
         }
 
-        input_row.append(&entry);
+        input_row.append(&overlay);
         input_row.append(&stop_btn);
         input_row.append(&send_btn);
         composer_outer.append(&input_row);
@@ -202,7 +295,8 @@ impl ChatView {
             root,
             scroller,
             messages_box,
-            entry,
+            text_view,
+            text_buffer,
             send_btn,
             stop_btn,
             approval_dropdown,
@@ -238,8 +332,7 @@ impl ChatView {
                 .label(
                     "Open a local Git repository (Ctrl+O) to spin up an isolated worktree.\n\
                      Shortcuts: Ctrl+N new task · Ctrl+D diff pane · Ctrl+J / F12 terminal · Ctrl+, preferences · Esc stop.\n\
-                     Tip: switch Provider to \"Offline Mock (Demo)\" in Preferences to test streaming,\n\
-                     collapsible Thinking, and Accept/Reject diff cards without an API key.",
+                     Composer: Enter to send · Shift+Enter for newline · Alt+Up/Down history · /help for slash commands.",
                 )
                 .justify(gtk::Justification::Center)
                 .wrap(true)
@@ -305,7 +398,7 @@ impl ChatView {
         if messages.is_empty() && tool_calls.is_empty() {
             self.messages_box.append(
                 &gtk::Label::builder()
-                    .label("New isolated worktree ready. Send a prompt below to begin.")
+                    .label("New isolated worktree ready. Send a prompt below (or /help) to begin.")
                     .halign(Align::Center)
                     .css_classes(["dim-label"])
                     .margin_top(48)
@@ -401,6 +494,13 @@ impl ChatView {
         self.scroll_to_bottom();
     }
 
+    pub fn append_tool_output(&self, call_id: &str, chunk: &str) {
+        if let Some(card) = self.tool_cards.borrow().get(call_id) {
+            card.append_output_chunk(chunk);
+        }
+        self.scroll_to_bottom();
+    }
+
     pub fn apply_tool_outcome(&self, outcome: &ToolCallOutcome) {
         if let Some(card) = self.tool_cards.borrow().get(&outcome.call_id) {
             card.apply_outcome(outcome);
@@ -421,7 +521,8 @@ impl ChatView {
     }
 
     pub fn focus_composer(&self) {
-        self.entry.grab_focus();
+        let _ = self.text_buffer.char_count();
+        self.text_view.grab_focus();
     }
 
     fn ensure_assistant_widget(&self, message_id: &str) -> AssistantMsgWidgets {

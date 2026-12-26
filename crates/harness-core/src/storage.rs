@@ -276,6 +276,22 @@ impl Storage {
         Ok(())
     }
 
+    pub fn rename_task(&self, task_id: &str, title: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE tasks SET title = ?1 WHERE id = ?2",
+            params![title, task_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_thread(&self, task_id: &str) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM messages WHERE task_id = ?1", params![task_id])?;
+        self.conn
+            .execute("DELETE FROM tool_calls WHERE task_id = ?1", params![task_id])?;
+        Ok(())
+    }
+
     pub fn upsert_message(&self, msg: &ChatMessage) -> Result<(), StorageError> {
         let role = role_to_str(msg.role);
         self.conn.execute(
@@ -426,5 +442,13 @@ mod tests {
         };
         store.upsert_message(&msg).unwrap();
         assert_eq!(store.list_messages("t1").unwrap()[0].content, "hello");
+
+        store.rename_task("t1", "Renamed Task").unwrap();
+        assert_eq!(store.get_task("t1").unwrap().unwrap().title, "Renamed Task");
+
+        store.clear_thread("t1").unwrap();
+        assert!(store.list_messages("t1").unwrap().is_empty());
+        assert!(store.list_tool_calls("t1").unwrap().is_empty());
+        assert!(store.get_task("t1").unwrap().is_some());
     }
 }

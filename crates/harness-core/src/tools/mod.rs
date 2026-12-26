@@ -153,6 +153,7 @@ impl ToolExecutor {
         tool_name: &str,
         args: &Value,
         timeout_secs: u64,
+        output_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> Result<String, String> {
         match tool_name {
             "list_dir" => {
@@ -223,7 +224,7 @@ impl ToolExecutor {
                     .ok_or_else(|| "missing 'command'".to_string())?;
                 let runner = runner_for_backend(backend);
                 let out = runner
-                    .run(worktree, command, timeout_secs)
+                    .run(worktree, command, timeout_secs, output_tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(out.format_for_tool())

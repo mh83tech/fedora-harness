@@ -14,7 +14,9 @@ use libadwaita::prelude::*;
 use crate::secrets;
 use crate::widgets::chat_view::ChatView;
 use crate::widgets::diff_pane::DiffPane;
-use crate::widgets::preferences::{present_preferences_dialog, ConnStatusTarget};
+use crate::widgets::preferences::{
+    populate_models_target, present_preferences_dialog, ConnStatusTarget, ModelsListTarget,
+};
 use crate::widgets::sidebar::{prompt_new_task, prompt_open_repo, Sidebar};
 use crate::widgets::terminal_drawer::TerminalDrawer;
 
@@ -50,6 +52,7 @@ impl HarnessWindow {
             initial_restored: false,
         }));
         let conn_status_target: ConnStatusTarget = Rc::new(RefCell::new(None));
+        let models_target: ModelsListTarget = Rc::new(RefCell::new(None));
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -263,6 +266,7 @@ impl HarnessWindow {
             let st = Rc::clone(&state);
             let tx = cmd_tx.clone();
             let target = Rc::clone(&conn_status_target);
+            let m_target = Rc::clone(&models_target);
             move || {
                 let (cfg, active_repo) = {
                     let s = st.borrow();
@@ -275,7 +279,14 @@ impl HarnessWindow {
                         .or_else(|| s.repos.first().cloned());
                     (s.config.clone(), repo)
                 };
-                present_preferences_dialog(&win, cfg, active_repo, tx.clone(), Rc::clone(&target));
+                present_preferences_dialog(
+                    &win,
+                    cfg,
+                    active_repo,
+                    tx.clone(),
+                    Rc::clone(&target),
+                    Rc::clone(&m_target),
+                );
             }
         };
 
@@ -304,6 +315,7 @@ impl HarnessWindow {
             let dt = diff_toggle.clone();
             let toasts = toast_overlay.clone();
             let conn_target = Rc::clone(&conn_status_target);
+            let m_target = Rc::clone(&models_target);
 
             gtk::glib::MainContext::default().spawn_local(async move {
                 while let Ok(event) = ev_rx.recv().await {
@@ -320,6 +332,7 @@ impl HarnessWindow {
                         &dt,
                         &toasts,
                         &conn_target,
+                        &m_target,
                     );
                 }
             });
@@ -475,6 +488,7 @@ fn handle_event(
     diff_toggle: &gtk::ToggleButton,
     toasts: &adw::ToastOverlay,
     conn_status_target: &ConnStatusTarget,
+    models_target: &ModelsListTarget,
 ) {
     match event {
         HarnessEvent::StateSnapshot {
@@ -657,6 +671,23 @@ fn handle_event(
                 chat_view.apply_tool_outcome(&outcome);
             }
         }
+        HarnessEvent::ToolOutputDelta {
+            task_id,
+            call_id,
+            chunk,
+        } => {
+            if state.borrow().active_task_id.as_deref() == Some(task_id.as_str()) {
+                chat_view.append_tool_output(&call_id, &chunk);
+            }
+        }
+        HarnessEvent::ModelsLoaded { models } => {
+            if !populate_models_target(models_target, &models) {
+                toasts.add_toast(adw::Toast::new(&format!(
+                    "Loaded {} models from endpoint",
+                    models.len()
+                )));
+            }
+        }
         HarnessEvent::DiffUpdated { task_id, diff } => {
             let (is_active, branch, backend) = {
                 let s = state.borrow();
@@ -747,6 +778,14 @@ fn install_css() {
             padding: 8px 10px;
             border-radius: 8px;
             background: alpha(currentColor, 0.07);
+        }
+        .composer-frame {
+            border-radius: 10px;
+            border: 1px solid alpha(currentColor, 0.18);
+            background: alpha(currentColor, 0.03);
+        }
+        .composer-frame:focus-within {
+            border-color: @accent_color;
         }
         .tool-card {
             padding: 12px 14px;
