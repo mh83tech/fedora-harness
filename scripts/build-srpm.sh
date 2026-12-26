@@ -16,9 +16,19 @@ RPMBUILD_DIR="${HOME}/rpmbuild"
 
 mkdir -p "$RPMBUILD_DIR/SOURCES" "$RPMBUILD_DIR/SRPMS" "$RPMBUILD_DIR/SPECS"
 
-echo "==> Archiving HEAD to $RPMBUILD_DIR/SOURCES/$TARBALL_NAME..."
-git -C "$REPO_ROOT" archive --format=tar.gz --prefix="${NAME}-${VERSION}/" \
-  -o "$RPMBUILD_DIR/SOURCES/$TARBALL_NAME" HEAD
+if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "==> Archiving HEAD via git archive to $RPMBUILD_DIR/SOURCES/$TARBALL_NAME..."
+  git -C "$REPO_ROOT" archive --format=tar.gz --prefix="${NAME}-${VERSION}/" \
+    -o "$RPMBUILD_DIR/SOURCES/$TARBALL_NAME" HEAD
+else
+  echo "==> No .git directory found; archiving working tree via tar to $RPMBUILD_DIR/SOURCES/$TARBALL_NAME..."
+  tar -C "$REPO_ROOT" \
+    --exclude='./target' \
+    --exclude='./.git' \
+    --exclude='./.env' \
+    --transform="s,^\.,${NAME}-${VERSION}," \
+    -czf "$RPMBUILD_DIR/SOURCES/$TARBALL_NAME" .
+fi
 
 cp "$SPEC_FILE" "$RPMBUILD_DIR/SPECS/${NAME}.spec"
 
