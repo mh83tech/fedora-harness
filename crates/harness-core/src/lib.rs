@@ -8,8 +8,8 @@ pub mod worktree;
 
 pub use config::{AppConfig, ExecutionBackend, ProviderPreset};
 pub use events::{
-    ApprovalMode, ChatMessage, HarnessEvent, MessageRole, RepoSummary, TaskSummary,
-    ToolCallOutcome, ToolCallRecord, ToolCallRequest, UiCommand,
+    ApprovalMode, ChangedFile, ChatMessage, DiffSummary, HarnessEvent, MessageRole, RepoSummary,
+    TaskSummary, ToolCallOutcome, ToolCallRecord, ToolCallRequest, UiCommand,
 };
 pub use runtime::{HarnessEventReceiver, HarnessRuntime, UiCommandSender};
 pub use storage::Storage;

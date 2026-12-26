@@ -201,10 +201,9 @@ impl AppConfig {
     }
 
     pub fn load_default() -> Self {
-        match Self::config_path().and_then(Self::load_from_path) {
-            Ok(cfg) => cfg,
-            Err(_) => Self::default(),
-        }
+        Self::config_path()
+            .and_then(Self::load_from_path)
+            .unwrap_or_default()
     }
 
     pub fn load_from_path(path: PathBuf) -> Result<Self, ConfigError> {

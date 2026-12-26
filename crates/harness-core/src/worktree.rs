@@ -5,6 +5,7 @@ use std::process::Command;
 use thiserror::Error;
 
 use crate::config::AppConfig;
+use crate::events::{ChangedFile, DiffSummary};
 
 #[derive(Debug, Error)]
 pub enum WorktreeError {
@@ -12,6 +13,8 @@ pub enum WorktreeError {
     NotAGitRepo(PathBuf),
     #[error("git command failed ({args}): {stderr}")]
     GitFailed { args: String, stderr: String },
+    #[error("nothing to commit in worktree")]
+    NothingToCommit,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -119,7 +122,15 @@ impl GitWorktreeManager {
 
     /// Returns unified diff against HEAD plus formatted new-file hunks for untracked files.
     pub fn diff_unified(&self, worktree_path: &Path) -> Result<String, WorktreeError> {
+        Ok(self.diff_summary(worktree_path)?.unified_diff)
+    }
+
+    /// Computes unified diff plus per-file addition/deletion counts including untracked files.
+    pub fn diff_summary(&self, worktree_path: &Path) -> Result<DiffSummary, WorktreeError> {
         let mut combined = run_git(worktree_path, &["diff", "HEAD"])?;
+        let numstat = run_git(worktree_path, &["diff", "--numstat", "HEAD"])?;
+
+        let mut files = parse_numstat(&numstat);
 
         let untracked_out =
             run_git(worktree_path, &["ls-files", "--others", "--exclude-standard"])?;
@@ -130,12 +141,45 @@ impl GitWorktreeManager {
                     if !combined.is_empty() && !combined.ends_with('\n') {
                         combined.push('\n');
                     }
+                    let lines = content.lines().count();
                     combined.push_str(&format_new_file_diff(rel, &content));
+                    files.push(ChangedFile {
+                        path: rel.to_string(),
+                        additions: lines,
+                        deletions: 0,
+                        is_untracked: true,
+                    });
                 }
             }
         }
 
-        Ok(combined)
+        let total_additions = files.iter().map(|f| f.additions).sum();
+        let total_deletions = files.iter().map(|f| f.deletions).sum();
+
+        Ok(DiffSummary {
+            unified_diff: combined,
+            files,
+            total_additions,
+            total_deletions,
+        })
+    }
+
+    /// Stages and commits all changes inside the isolated task worktree, returning the short SHA.
+    pub fn commit_all(&self, worktree_path: &Path, message: &str) -> Result<String, WorktreeError> {
+        let msg = message.trim();
+        let msg = if msg.is_empty() {
+            "chore: apply Fedora Harness task changes"
+        } else {
+            msg
+        };
+        let status = run_git(worktree_path, &["status", "--porcelain"])?;
+        if status.trim().is_empty() {
+            return Err(WorktreeError::NothingToCommit);
+        }
+        run_git(worktree_path, &["add", "-A"])?;
+        run_git(worktree_path, &["commit", "-m", msg])?;
+        let sha = run_git(worktree_path, &["rev-parse", "--short", "HEAD"])?;
+        Ok(sha.trim().to_string())
     }
 }
 
@@ -149,6 +193,70 @@ pub fn format_new_file_diff(rel_path: &str, content: &str) -> String {
         out.push('+');
         out.push_str(line);
         out.push('\n');
+    }
+    out
+}
+
+/// Builds a `DiffSummary` from a raw unified diff preview string (e.g. before a patch is applied).
+pub fn diff_summary_from_preview(unified_diff: &str) -> DiffSummary {
+    let mut files: Vec<ChangedFile> = Vec::new();
+    let mut current: Option<ChangedFile> = None;
+
+    for line in unified_diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            if let Some(prev) = current.take() {
+                files.push(prev);
+            }
+            let cleaned = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
+            if cleaned != "/dev/null" {
+                current = Some(ChangedFile {
+                    path: cleaned.to_string(),
+                    additions: 0,
+                    deletions: 0,
+                    is_untracked: false,
+                });
+            }
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            if let Some(f) = current.as_mut() {
+                f.additions += 1;
+            }
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            if let Some(f) = current.as_mut() {
+                f.deletions += 1;
+            }
+        }
+    }
+    if let Some(last) = current {
+        files.push(last);
+    }
+
+    let total_additions = files.iter().map(|f| f.additions).sum();
+    let total_deletions = files.iter().map(|f| f.deletions).sum();
+
+    DiffSummary {
+        unified_diff: unified_diff.to_string(),
+        files,
+        total_additions,
+        total_deletions,
+    }
+}
+
+fn parse_numstat(stdout: &str) -> Vec<ChangedFile> {
+    let mut out = Vec::new();
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(add_s), Some(del_s), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let additions = add_s.parse::<usize>().unwrap_or(0);
+        let deletions = del_s.parse::<usize>().unwrap_or(0);
+        out.push(ChangedFile {
+            path: path.to_string(),
+            additions,
+            deletions,
+            is_untracked: false,
+        });
     }
     out
 }
@@ -253,22 +361,46 @@ mod tests {
             "# Sample\nUpdated in worktree\n",
         )
         .unwrap();
-        fs::write(wt.worktree_path.join("NEW_FILE.md"), "hello\n").unwrap();
+        fs::write(wt.worktree_path.join("NEW_FILE.md"), "hello\nworld\n").unwrap();
 
         // Main checkout must remain untouched.
         let main_readme = fs::read_to_string(root.join("README.md")).unwrap();
         assert_eq!(main_readme, "# Sample\nInitial line\n");
         assert!(!root.join("NEW_FILE.md").exists());
 
-        let diff = mgr.diff_unified(&wt.worktree_path).expect("diff unified");
-        assert!(diff.contains("-Initial line"));
-        assert!(diff.contains("+Updated in worktree"));
-        assert!(diff.contains("NEW_FILE.md"));
-        assert!(diff.contains("+hello"));
+        let summary = mgr.diff_summary(&wt.worktree_path).expect("diff summary");
+        assert!(summary.unified_diff.contains("-Initial line"));
+        assert!(summary.unified_diff.contains("+Updated in worktree"));
+        assert_eq!(summary.files.len(), 2);
+        assert_eq!(summary.total_additions, 3);
+        assert_eq!(summary.total_deletions, 1);
+
+        // Commit inside isolated worktree; main branch stays clean and unchanged.
+        let sha = mgr
+            .commit_all(&wt.worktree_path, "feat: update readme and add notes")
+            .expect("commit worktree");
+        assert!(!sha.is_empty());
+        let after = mgr.diff_summary(&wt.worktree_path).expect("clean diff");
+        assert!(after.unified_diff.trim().is_empty());
+        assert!(after.files.is_empty());
+        assert!(matches!(
+            mgr.commit_all(&wt.worktree_path, "empty"),
+            Err(WorktreeError::NothingToCommit)
+        ));
 
         mgr.remove_worktree(&root, &wt.worktree_path, true)
             .expect("remove worktree");
         assert!(!wt.worktree_path.exists());
         assert_eq!(mgr.list_worktrees(&root).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn diff_summary_from_preview_counts_lines() {
+        let preview = "diff --git a/foo.rs b/foo.rs\n--- a/foo.rs\n+++ b/foo.rs\n@@ -1,2 +1,3 @@\n-old\n+new1\n+new2\n";
+        let s = diff_summary_from_preview(preview);
+        assert_eq!(s.files.len(), 1);
+        assert_eq!(s.files[0].path, "foo.rs");
+        assert_eq!(s.total_additions, 2);
+        assert_eq!(s.total_deletions, 1);
     }
 }

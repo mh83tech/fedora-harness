@@ -2,6 +2,7 @@ pub mod mock;
 pub mod openai_compat;
 
 use std::path::Path;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,8 @@ pub enum LlmError {
     MissingApiKey(String),
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("provider returned error status {status}: {body}")]
-    ApiStatus { status: u16, body: String },
+    #[error("provider error ({status}): {message}")]
+    ApiStatus { status: u16, message: String },
     #[error("invalid response JSON: {0}")]
     Json(#[from] serde_json::Error),
     #[error("channel closed")]
@@ -32,10 +33,25 @@ pub struct LlmMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// Preserved across multi-turn tool loops for DeepSeek reasoning models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<LlmToolCall>>,
+}
+
+impl LlmMessage {
+    pub fn simple(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: Some(content.into()),
+            reasoning_content: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -55,6 +71,7 @@ pub struct LlmFunctionCall {
 
 #[derive(Debug, Clone)]
 pub enum LlmStreamEvent {
+    ReasoningDelta(String),
     TextDelta(String),
     ToolCall(LlmToolCall),
     Done,
@@ -65,6 +82,14 @@ pub struct LlmRequest {
     pub messages: Vec<LlmMessage>,
     pub tools: Value,
     pub worktree_path: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionReport {
+    pub ok: bool,
+    pub message: String,
+    pub latency_ms: u64,
+    pub model_count: Option<usize>,
 }
 
 #[async_trait]
@@ -100,6 +125,58 @@ pub fn provider_from_config(
     };
 
     Ok(Box::new(OpenAiCompatProvider::new(base_url, trimmed_key)))
+}
+
+/// Checks endpoint reachability via `GET {base_url}/models` and returns latency + model count.
+pub async fn test_connection(config: &AppConfig, api_key: Option<String>) -> ConnectionReport {
+    if config.provider_preset == ProviderPreset::Mock {
+        return ConnectionReport {
+            ok: true,
+            message: "Offline Mock provider ready (no network required)".to_string(),
+            latency_ms: 0,
+            model_count: Some(1),
+        };
+    }
+
+    let defaults = config.provider_preset.defaults();
+    let trimmed_key = api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+
+    if defaults.requires_api_key && trimmed_key.is_none() {
+        return ConnectionReport {
+            ok: false,
+            message: format!(
+                "No API key stored in GNOME Keyring for {}",
+                defaults.display_name
+            ),
+            latency_ms: 0,
+            model_count: None,
+        };
+    }
+
+    let base_url = if config.base_url.trim().is_empty() {
+        defaults.base_url.to_string()
+    } else {
+        config.base_url.trim().to_string()
+    };
+
+    let started = Instant::now();
+    let client = OpenAiCompatProvider::new(base_url, trimmed_key);
+    match client.list_models().await {
+        Ok(models) => ConnectionReport {
+            ok: true,
+            message: format!("Connected ({} models available)", models.len()),
+            latency_ms: started.elapsed().as_millis() as u64,
+            model_count: Some(models.len()),
+        },
+        Err(e) => ConnectionReport {
+            ok: false,
+            message: e.to_string(),
+            latency_ms: started.elapsed().as_millis() as u64,
+            model_count: None,
+        },
+    }
 }
 
 pub fn system_prompt(worktree_path: &Path) -> String {

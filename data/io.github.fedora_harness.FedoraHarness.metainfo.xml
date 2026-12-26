@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.fedora_harness.FedoraHarness</id>
+  <name>Fedora Harness</name>
+  <summary>Native GNOME desktop coding agent for Fedora Linux</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      Fedora Harness is a native GTK4 and libadwaita coding agent built for
+      Fedora Linux. It isolates every coding task in its own Git worktree,
+      streams responses from OpenAI-compatible endpoints (defaulting to
+      Fireworks AI DeepSeek V4.1 Flash 1214 Flex), stores API keys securely in
+      GNOME Keyring via libsecret, and runs commands either directly on the
+      host or inside rootless Podman containers.
+    </p>
+    <ul>
+      <li>3-pane adaptive GNOME layout with sidebar, streaming chat, and GtkSourceView 5 unified diff viewer</li>
+      <li>Collapsible Thinking view for reasoning models and Accept/Reject tool-approval cards</li>
+      <li>Embedded VTE4 terminal drawer spawned asynchronously in the active worktree</li>
+      <li>Per-workspace Host direct or rootless Podman execution toggle</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.fedora_harness.FedoraHarness.desktop</launchable>
+  <provides>
+    <binary>fedora-harness</binary>
+  </provides>
+  <categories>
+    <category>Development</category>
+    <category>IDE</category>
+  </categories>
+  <releases>
+    <release version="0.2.0" date="2026-12-26">
+      <description>
+        <p>Phase 2: DeepSeek reasoning view, stream cancellation, changed-file pills, worktree commit popover, endpoint connection test, keyboard shortcuts, and Fedora desktop integration assets.</p>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-12-25">
+      <description>
+        <p>Phase 1 MVP: decoupled harness-core and harness-ui workspace with Git worktree isolation, OpenAI-compatible SSE client, libsecret keyring, and VTE4 drawer.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1" />
+</component>

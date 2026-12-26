@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gtk4::prelude::*;
 use gtk4::{self as gtk, Align};
 use harness_core::{
@@ -8,11 +11,14 @@ use libadwaita::prelude::*;
 
 use crate::secrets;
 
+pub type ConnStatusTarget = Rc<RefCell<Option<adw::ActionRow>>>;
+
 pub fn present_preferences_dialog(
     parent: &adw::ApplicationWindow,
     current_config: AppConfig,
     active_repo: Option<RepoSummary>,
     cmd_tx: UiCommandSender,
+    conn_status_target: ConnStatusTarget,
 ) {
     let dialog = adw::PreferencesDialog::builder()
         .title("Preferences")
@@ -73,11 +79,23 @@ pub fn present_preferences_dialog(
     key_btns.append(&save_key_btn);
     key_status_row.add_suffix(&key_btns);
 
+    let conn_row = adw::ActionRow::builder()
+        .title("Connection Test")
+        .subtitle("Calls GET /models using your saved keyring API key")
+        .build();
+    let test_btn = gtk::Button::builder()
+        .label("Test Connection")
+        .valign(Align::Center)
+        .build();
+    conn_row.add_suffix(&test_btn);
+    *conn_status_target.borrow_mut() = Some(conn_row.clone());
+
     provider_group.add(&preset_row);
     provider_group.add(&base_url_row);
     provider_group.add(&model_row);
     provider_group.add(&api_key_row);
     provider_group.add(&key_status_row);
+    provider_group.add(&conn_row);
     page.add(&provider_group);
 
     let refresh_key_status = {
@@ -159,6 +177,43 @@ pub fn present_preferences_dialog(
         });
     }
 
+    {
+        let pr = preset_row.clone();
+        let bu = base_url_row.clone();
+        let mr = model_row.clone();
+        let kr = api_key_row.clone();
+        let cr = conn_row.clone();
+        let tx = cmd_tx.clone();
+        let base_cfg = current_config.clone();
+        test_btn.connect_clicked(move |_| {
+            let preset = ProviderPreset::from_index(pr.selected());
+            let test_cfg = AppConfig {
+                provider_preset: preset,
+                base_url: bu.text().to_string(),
+                model: mr.text().to_string(),
+                default_approval_mode: base_cfg.default_approval_mode,
+                default_podman_image: base_cfg.default_podman_image.clone(),
+            };
+            let typed_key = kr.text().to_string();
+            let tx_c = tx.clone();
+            let cr_c = cr.clone();
+            cr_c.set_subtitle("Testing connection…");
+            gtk::glib::MainContext::default().spawn_local(async move {
+                let api_key = if !typed_key.trim().is_empty() {
+                    Some(typed_key.trim().to_string())
+                } else if preset.defaults().requires_api_key {
+                    secrets::lookup_api_key(preset.id()).await.ok().flatten()
+                } else {
+                    None
+                };
+                let _ = tx_c.try_send(UiCommand::TestConnection {
+                    config: test_cfg,
+                    api_key,
+                });
+            });
+        });
+    }
+
     // --- Execution & Sandboxing Group ---
     let sandbox_group = adw::PreferencesGroup::builder()
         .title("Execution & Sandboxing")
@@ -209,7 +264,9 @@ pub fn present_preferences_dialog(
         let sw = podman_switch;
         let base_cfg = current_config;
         let repo_id = active_repo.map(|r| r.id);
+        let target = conn_status_target;
         dialog.connect_closed(move |_| {
+            *target.borrow_mut() = None;
             let preset = ProviderPreset::from_index(pr.selected());
             let new_cfg = AppConfig {
                 provider_preset: preset,

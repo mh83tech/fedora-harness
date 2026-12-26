@@ -6,10 +6,12 @@ use gtk4::prelude::*;
 use gtk4::{self as gtk, Align, Orientation};
 use harness_core::{RepoSummary, TaskSummary, UiCommand, UiCommandSender};
 use libadwaita as adw;
+use libadwaita::prelude::*;
 
 #[derive(Clone)]
 pub struct Sidebar {
     pub page: adw::NavigationPage,
+    window: adw::ApplicationWindow,
     list_box: gtk::ListBox,
     active_task_id: Rc<RefCell<Option<String>>>,
     cmd_tx: UiCommandSender,
@@ -24,24 +26,13 @@ impl Sidebar {
 
         let open_btn = gtk::Button::builder()
             .icon_name("folder-open-symbolic")
-            .tooltip_text("Open Git repository")
+            .tooltip_text("Open Git repository (Ctrl+O)")
             .build();
         {
             let win = window.clone();
             let tx = cmd_tx.clone();
             open_btn.connect_clicked(move |_| {
-                let dialog = gtk::FileDialog::builder()
-                    .title("Open Git Repository")
-                    .modal(true)
-                    .build();
-                let tx_inner = tx.clone();
-                dialog.select_folder(Some(&win), None::<&gio::Cancellable>, move |res| {
-                    if let Ok(file) = res {
-                        if let Some(path) = file.path() {
-                            let _ = tx_inner.try_send(UiCommand::OpenRepo { path });
-                        }
-                    }
-                });
+                prompt_open_repo(&win, tx.clone());
             });
         }
         header.pack_start(&open_btn);
@@ -66,6 +57,7 @@ impl Sidebar {
 
         Self {
             page,
+            window: window.clone(),
             list_box,
             active_task_id: Rc::new(RefCell::new(None)),
             cmd_tx,
@@ -83,7 +75,7 @@ impl Sidebar {
 
         if repos.is_empty() {
             let empty = gtk::Label::builder()
-                .label("Open a local Git repository\nto start an isolated task.")
+                .label("Open a local Git repository\n(Ctrl+O) to start an isolated task.")
                 .justify(gtk::Justification::Center)
                 .wrap(true)
                 .css_classes(["dim-label"])
@@ -134,19 +126,19 @@ impl Sidebar {
 
             let new_task_btn = gtk::Button::builder()
                 .icon_name("list-add-symbolic")
-                .tooltip_text("New isolated worktree task")
+                .tooltip_text("New isolated worktree task (Ctrl+N)")
                 .css_classes(["flat", "circular"])
                 .build();
             {
+                let win = self.window.clone();
                 let tx = self.cmd_tx.clone();
                 let repo_id = repo.id.clone();
-                let next_num = tasks.iter().filter(|t| t.repo_id == repo.id).count() + 1;
+                let default_name = format!(
+                    "Task {}",
+                    tasks.iter().filter(|t| t.repo_id == repo.id).count() + 1
+                );
                 new_task_btn.connect_clicked(move |_| {
-                    let _ = tx.try_send(UiCommand::CreateTask {
-                        repo_id: repo_id.clone(),
-                        title: format!("Task {next_num}"),
-                        base_ref: None,
-                    });
+                    prompt_new_task(&win, repo_id.clone(), &default_name, tx.clone());
                 });
             }
             repo_header.append(&new_task_btn);
@@ -231,4 +223,72 @@ impl Sidebar {
             }
         }
     }
+}
+
+pub fn prompt_open_repo(win: &adw::ApplicationWindow, cmd_tx: UiCommandSender) {
+    let dialog = gtk::FileDialog::builder()
+        .title("Open Git Repository")
+        .modal(true)
+        .build();
+    dialog.select_folder(Some(win), None::<&gio::Cancellable>, move |res| {
+        if let Ok(file) = res {
+            if let Some(path) = file.path() {
+                let _ = cmd_tx.try_send(UiCommand::OpenRepo { path });
+            }
+        }
+    });
+}
+
+pub fn prompt_new_task(
+    win: &adw::ApplicationWindow,
+    repo_id: String,
+    default_title: &str,
+    cmd_tx: UiCommandSender,
+) {
+    let entry = gtk::Entry::builder()
+        .text(default_title)
+        .placeholder_text("e.g. fix-login-bug")
+        .build();
+
+    let dialog = adw::AlertDialog::builder()
+        .heading("New Isolated Worktree Task")
+        .body("A new Git branch and worktree will be created without modifying your main checkout.")
+        .extra_child(&entry)
+        .default_response("create")
+        .close_response("cancel")
+        .build();
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("create", "Create Task");
+    dialog.set_response_appearance("create", adw::ResponseAppearance::Suggested);
+
+    {
+        let dlg = dialog.clone();
+        let tx = cmd_tx.clone();
+        let rid = repo_id.clone();
+        entry.connect_activate(move |e| {
+            let title = e.text().to_string();
+            let _ = tx.try_send(UiCommand::CreateTask {
+                repo_id: rid.clone(),
+                title,
+                base_ref: None,
+            });
+            dlg.force_close();
+        });
+    }
+
+    let entry_c = entry.clone();
+    dialog.connect_response(None, move |_, resp| {
+        if resp == "create" {
+            let title = entry_c.text().to_string();
+            let _ = cmd_tx.try_send(UiCommand::CreateTask {
+                repo_id: repo_id.clone(),
+                title,
+                base_ref: None,
+            });
+        }
+    });
+
+    dialog.present(Some(win));
+    entry.grab_focus();
+    entry.select_region(0, -1);
 }

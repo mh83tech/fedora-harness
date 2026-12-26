@@ -5,27 +5,36 @@ use std::sync::{Arc, Mutex};
 use async_channel::{Receiver, Sender};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
 
 use crate::config::{AppConfig, ExecutionBackend};
 use crate::events::{
-    ChatMessage, HarnessEvent, MessageRole, RepoSummary, TaskSummary, ToolCallOutcome,
+    ChatMessage, DiffSummary, HarnessEvent, MessageRole, RepoSummary, TaskSummary, ToolCallOutcome,
     ToolCallRecord, ToolCallRequest, UiCommand,
 };
-use crate::llm::{provider_from_config, system_prompt, LlmMessage, LlmRequest, LlmStreamEvent};
+use crate::llm::{
+    provider_from_config, system_prompt, test_connection, LlmMessage, LlmRequest, LlmStreamEvent,
+};
 use crate::storage::Storage;
 use crate::tools::approval::{ApprovalGate, GateDecision};
 use crate::tools::{summarize_tool_call, tool_definitions, ToolExecutor};
-use crate::worktree::GitWorktreeManager;
+use crate::worktree::{diff_summary_from_preview, GitWorktreeManager};
 
 pub type UiCommandSender = Sender<UiCommand>;
 pub type HarnessEventReceiver = Receiver<HarnessEvent>;
+
+struct PendingWaiter {
+    task_id: String,
+    tx: oneshot::Sender<bool>,
+}
 
 struct SharedState {
     config: AppConfig,
     storage: Storage,
     worktrees: GitWorktreeManager,
     gate: ApprovalGate,
-    pending_waiters: HashMap<String, oneshot::Sender<bool>>,
+    pending_waiters: HashMap<String, PendingWaiter>,
+    active_tasks: HashMap<String, AbortHandle>,
     persist_config: bool,
 }
 
@@ -62,6 +71,7 @@ impl HarnessRuntime {
             worktrees,
             gate: ApprovalGate::new(initial_mode),
             pending_waiters: HashMap::new(),
+            active_tasks: HashMap::new(),
             persist_config,
         }));
 
@@ -104,7 +114,11 @@ async fn run_loop(
                 handle_select_task(&state, &task_id, &ev_tx).await;
             }
             UiCommand::RemoveTaskWorktree { task_id } => {
+                handle_cancel_task(&state, &task_id, &ev_tx, false).await;
                 handle_remove_task(&state, &task_id, &ev_tx).await;
+            }
+            UiCommand::CommitWorktree { task_id, message } => {
+                handle_commit_worktree(&state, &task_id, &message, &ev_tx).await;
             }
             UiCommand::SetApprovalMode { mode } => {
                 if let Ok(mut s) = state.lock() {
@@ -149,18 +163,102 @@ async fn run_loop(
             UiCommand::ResolveToolCall { call_id, approved } => {
                 handle_resolve_tool_call(&state, &call_id, approved, &ev_tx).await;
             }
+            UiCommand::CancelTask { task_id } => {
+                handle_cancel_task(&state, &task_id, &ev_tx, true).await;
+            }
+            UiCommand::TestConnection { config, api_key } => {
+                let tx = ev_tx.clone();
+                tokio::spawn(async move {
+                    let report = test_connection(&config, api_key).await;
+                    let _ = tx
+                        .send(HarnessEvent::ConnectionTestResult {
+                            ok: report.ok,
+                            message: report.message,
+                            latency_ms: report.latency_ms,
+                            model_count: report.model_count,
+                        })
+                        .await;
+                });
+            }
             UiCommand::SendPrompt {
                 task_id,
                 content,
                 api_key,
             } => {
+                // Cancel any prior in-flight turn on the same task before launching a new one.
+                handle_cancel_task(&state, &task_id, &ev_tx, false).await;
+
                 let st = Arc::clone(&state);
                 let tx = ev_tx.clone();
-                tokio::spawn(async move {
-                    run_agent_turn(st, task_id, content, api_key, tx).await;
+                let tid = task_id.clone();
+                let handle = tokio::spawn(async move {
+                    run_agent_turn(st.clone(), tid.clone(), content, api_key, tx).await;
+                    if let Ok(mut s) = st.lock() {
+                        s.active_tasks.remove(&tid);
+                    }
                 });
+                if let Ok(mut s) = state.lock() {
+                    s.active_tasks.insert(task_id, handle.abort_handle());
+                }
             }
         }
+    }
+}
+
+async fn handle_cancel_task(
+    state: &Arc<Mutex<SharedState>>,
+    task_id: &str,
+    ev_tx: &Sender<HarnessEvent>,
+    emit_completion: bool,
+) {
+    let (abort_handle, cancelled_call_ids) = {
+        let mut s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let abort = s.active_tasks.remove(task_id);
+        let to_remove: Vec<String> = s
+            .pending_waiters
+            .iter()
+            .filter(|(_, w)| w.task_id == task_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for cid in &to_remove {
+            if let Some(waiter) = s.pending_waiters.remove(cid) {
+                let _ = waiter.tx.send(false);
+            }
+            let _ = s
+                .storage
+                .update_tool_call_status(cid, "rejected", Some("Cancelled by user."));
+        }
+        (abort, to_remove)
+    };
+
+    if let Some(handle) = abort_handle {
+        handle.abort();
+    }
+
+    for cid in cancelled_call_ids {
+        let _ = ev_tx
+            .send(HarnessEvent::ToolCallResult {
+                outcome: ToolCallOutcome {
+                    call_id: cid,
+                    task_id: task_id.to_string(),
+                    tool_name: "cancelled".to_string(),
+                    approved: false,
+                    success: false,
+                    output: "Cancelled by user.".to_string(),
+                },
+            })
+            .await;
+    }
+
+    if emit_completion {
+        let _ = ev_tx
+            .send(HarnessEvent::TaskCompleted {
+                task_id: task_id.to_string(),
+            })
+            .await;
     }
 }
 
@@ -218,7 +316,6 @@ async fn handle_open_repo(
 
     match saved {
         Ok(r) => {
-            // Auto-create an initial worktree task if this repo has no tasks yet.
             let has_tasks = state
                 .lock()
                 .ok()
@@ -242,17 +339,20 @@ async fn handle_create_task(
     base_ref: Option<String>,
     ev_tx: &Sender<HarnessEvent>,
 ) {
-    let (repo, mgr) = {
+    let repo_and_mgr = {
         let s = match state.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
-        let Some(repo) = s.storage.get_repo(&repo_id).ok().flatten() else {
-            drop(s);
-            send_error(ev_tx, "create_task", "Repository not found").await;
-            return;
-        };
-        (repo, s.worktrees.clone())
+        s.storage
+            .get_repo(&repo_id)
+            .ok()
+            .flatten()
+            .map(|r| (r, s.worktrees.clone()))
+    };
+    let Some((repo, mgr)) = repo_and_mgr else {
+        send_error(ev_tx, "create_task", "Repository not found").await;
+        return;
     };
 
     let clean_title = if title.trim().is_empty() {
@@ -289,9 +389,48 @@ async fn handle_create_task(
         return;
     }
 
-    let _ = ev_tx.send(HarnessEvent::WorktreeReady { task: task.clone() }).await;
+    let _ = ev_tx
+        .send(HarnessEvent::WorktreeReady { task: task.clone() })
+        .await;
     emit_snapshot(state, ev_tx).await;
     handle_select_task(state, &task.id, ev_tx).await;
+}
+
+async fn handle_commit_worktree(
+    state: &Arc<Mutex<SharedState>>,
+    task_id: &str,
+    message: &str,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let target = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        s.storage
+            .get_task(task_id)
+            .ok()
+            .flatten()
+            .map(|t| (t, s.worktrees.clone()))
+    };
+    let Some((task, mgr)) = target else {
+        send_error(ev_tx, "commit", "Task not found").await;
+        return;
+    };
+
+    match mgr.commit_all(&task.worktree_path, message) {
+        Ok(sha) => {
+            let _ = ev_tx
+                .send(HarnessEvent::WorktreeCommitted {
+                    task_id: task_id.to_string(),
+                    commit_hash: sha,
+                    message: message.trim().to_string(),
+                })
+                .await;
+            emit_diff(state, task_id, ev_tx).await;
+        }
+        Err(e) => send_error(ev_tx, "commit", e.to_string()).await,
+    }
 }
 
 async fn handle_select_task(
@@ -318,10 +457,10 @@ async fn handle_select_task(
         let tool_calls = s.storage.list_tool_calls(task_id).unwrap_or_default();
         let diff = if task.worktree_path.exists() {
             s.worktrees
-                .diff_unified(&task.worktree_path)
+                .diff_summary(&task.worktree_path)
                 .unwrap_or_default()
         } else {
-            String::new()
+            DiffSummary::default()
         };
         Some(HarnessEvent::ThreadLoaded {
             task,
@@ -385,8 +524,8 @@ async fn handle_resolve_tool_call(
 
     match result {
         Ok(_) => {
-            if let Some(tx) = waiter {
-                let _ = tx.send(approved);
+            if let Some(w) = waiter {
+                let _ = w.tx.send(approved);
             }
         }
         Err(e) => {
@@ -408,14 +547,14 @@ async fn emit_diff(state: &Arc<Mutex<SharedState>>, task_id: &str, ev_tx: &Sende
             return;
         }
         s.worktrees
-            .diff_unified(&task.worktree_path)
+            .diff_summary(&task.worktree_path)
             .unwrap_or_default()
     };
 
     let _ = ev_tx
         .send(HarnessEvent::DiffUpdated {
             task_id: task_id.to_string(),
-            unified_diff: diff,
+            diff,
         })
         .await;
 }
@@ -448,6 +587,7 @@ async fn run_agent_turn(
             task_id: task_id.clone(),
             role: MessageRole::User,
             content: user_content.clone(),
+            reasoning_content: None,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
         let _ = s.storage.upsert_message(&user_msg);
@@ -467,12 +607,10 @@ async fn run_agent_turn(
         }
     };
 
-    let mut llm_messages = vec![LlmMessage {
-        role: "system".to_string(),
-        content: Some(system_prompt(&task.worktree_path)),
-        tool_call_id: None,
-        tool_calls: None,
-    }];
+    let mut llm_messages = vec![LlmMessage::simple(
+        "system",
+        system_prompt(&task.worktree_path),
+    )];
     for msg in history {
         let role = match msg.role {
             MessageRole::User => "user",
@@ -483,6 +621,7 @@ async fn run_agent_turn(
         llm_messages.push(LlmMessage {
             role: role.to_string(),
             content: Some(msg.content),
+            reasoning_content: msg.reasoning_content,
             tool_call_id: None,
             tool_calls: None,
         });
@@ -500,6 +639,7 @@ async fn run_agent_turn(
 
         let assistant_msg_id = uuid::Uuid::new_v4().to_string();
         let mut assistant_text = String::new();
+        let mut reasoning_text = String::new();
         let mut requested_tools = Vec::new();
 
         let prov_ref = provider.as_ref();
@@ -519,6 +659,14 @@ async fn run_agent_turn(
                 }
                 maybe_ev = stream_rx.recv() => {
                     match maybe_ev {
+                        Some(LlmStreamEvent::ReasoningDelta(delta)) => {
+                            reasoning_text.push_str(&delta);
+                            let _ = ev_tx.send(HarnessEvent::ReasoningDelta {
+                                task_id: task_id.clone(),
+                                message_id: assistant_msg_id.clone(),
+                                delta,
+                            }).await;
+                        }
                         Some(LlmStreamEvent::TextDelta(delta)) => {
                             assistant_text.push_str(&delta);
                             let _ = ev_tx.send(HarnessEvent::TextDelta {
@@ -548,13 +696,20 @@ async fn run_agent_turn(
             break;
         }
 
-        if !assistant_text.is_empty() {
+        let stored_reasoning = if reasoning_text.is_empty() {
+            None
+        } else {
+            Some(reasoning_text)
+        };
+
+        if !assistant_text.is_empty() || stored_reasoning.is_some() {
             if let Ok(s) = state.lock() {
                 let _ = s.storage.upsert_message(&ChatMessage {
                     id: assistant_msg_id,
                     task_id: task_id.clone(),
                     role: MessageRole::Assistant,
                     content: assistant_text.clone(),
+                    reasoning_content: stored_reasoning.clone(),
                     created_at: chrono::Utc::now().to_rfc3339(),
                 });
             }
@@ -564,6 +719,7 @@ async fn run_agent_turn(
             break;
         }
 
+        // Preserve reasoning_content alongside tool_calls for DeepSeek V4.1 Flash multi-turn loops.
         llm_messages.push(LlmMessage {
             role: "assistant".to_string(),
             content: if assistant_text.is_empty() {
@@ -571,13 +727,14 @@ async fn run_agent_turn(
             } else {
                 Some(assistant_text)
             },
+            reasoning_content: stored_reasoning,
             tool_call_id: None,
             tool_calls: Some(requested_tools.clone()),
         });
 
         for tc in requested_tools {
-            let parsed_args: Value =
-                serde_json::from_str(&tc.function.arguments).unwrap_or_else(|_| Value::Object(Default::default()));
+            let parsed_args: Value = serde_json::from_str(&tc.function.arguments)
+                .unwrap_or_else(|_| Value::Object(Default::default()));
             let preview_diff =
                 ToolExecutor::preview_diff(&task.worktree_path, &tc.function.name, &parsed_args);
             let summary = summarize_tool_call(&tc.function.name, &parsed_args);
@@ -616,7 +773,13 @@ async fn run_agent_turn(
 
                 let waiter = if matches!(decision, GateDecision::NeedsApproval) {
                     let (wtx, wrx) = oneshot::channel();
-                    s.pending_waiters.insert(tc.id.clone(), wtx);
+                    s.pending_waiters.insert(
+                        tc.id.clone(),
+                        PendingWaiter {
+                            task_id: task_id.clone(),
+                            tx: wtx,
+                        },
+                    );
                     Some(wrx)
                 } else {
                     None
@@ -649,6 +812,7 @@ async fn run_agent_turn(
                     llm_messages.push(LlmMessage {
                         role: "tool".to_string(),
                         content: Some(reason),
+                        reasoning_content: None,
                         tool_call_id: Some(tc.id),
                         tool_calls: None,
                     });
@@ -662,7 +826,7 @@ async fn run_agent_turn(
                         let _ = ev_tx
                             .send(HarnessEvent::DiffUpdated {
                                 task_id: task_id.clone(),
-                                unified_diff: diff_preview,
+                                diff: diff_summary_from_preview(&diff_preview),
                             })
                             .await;
                     }
@@ -696,6 +860,7 @@ async fn run_agent_turn(
                 llm_messages.push(LlmMessage {
                     role: "tool".to_string(),
                     content: Some(msg),
+                    reasoning_content: None,
                     tool_call_id: Some(tc.id),
                     tool_calls: None,
                 });
@@ -741,6 +906,7 @@ async fn run_agent_turn(
             llm_messages.push(LlmMessage {
                 role: "tool".to_string(),
                 content: Some(output),
+                reasoning_content: None,
                 tool_call_id: Some(tc.id),
                 tool_calls: None,
             });
@@ -813,9 +979,11 @@ mod tests {
         let wt_tmp = tempfile::tempdir().unwrap();
         init_repo(repo_tmp.path());
 
-        let mut cfg = AppConfig::default();
-        cfg.provider_preset = ProviderPreset::Mock;
-        cfg.default_approval_mode = ApprovalMode::RequireApproval;
+        let cfg = AppConfig {
+            provider_preset: ProviderPreset::Mock,
+            default_approval_mode: ApprovalMode::RequireApproval,
+            ..AppConfig::default()
+        };
 
         let store = Storage::open_in_memory().unwrap();
         let mgr = GitWorktreeManager::new(wt_tmp.path().to_path_buf());
@@ -847,6 +1015,7 @@ mod tests {
             .await
             .unwrap();
 
+        let mut saw_reasoning = false;
         let mut saw_delta = false;
         let mut saw_result = false;
         let mut saw_diff = false;
@@ -857,6 +1026,7 @@ mod tests {
                 .expect("timeout waiting for event")
                 .unwrap()
             {
+                HarnessEvent::ReasoningDelta { .. } => saw_reasoning = true,
                 HarnessEvent::TextDelta { .. } => saw_delta = true,
                 HarnessEvent::ToolCallRequested { request } => {
                     assert!(request.preview_diff.is_some());
@@ -873,9 +1043,10 @@ mod tests {
                     assert_eq!(outcome.approved, approve);
                     assert_eq!(outcome.success, approve);
                 }
-                HarnessEvent::DiffUpdated { unified_diff, .. } => {
-                    if approve && unified_diff.contains("HARNESS_NOTES.md") {
+                HarnessEvent::DiffUpdated { diff, .. } => {
+                    if approve && diff.unified_diff.contains("HARNESS_NOTES.md") {
                         saw_diff = true;
+                        assert!(!diff.files.is_empty());
                     }
                 }
                 HarnessEvent::TaskCompleted { .. } => break,
@@ -886,6 +1057,7 @@ mod tests {
             }
         }
 
+        assert!(saw_reasoning);
         assert!(saw_delta);
         assert!(saw_result);
         assert_eq!(task.worktree_path.join("HARNESS_NOTES.md").exists(), approve);
@@ -893,12 +1065,141 @@ mod tests {
         assert!(!repo_tmp.path().join("HARNESS_NOTES.md").exists());
         if approve {
             assert!(saw_diff);
+            // Verify CommitWorktree works inside the isolated worktree.
+            cmd_tx
+                .send(UiCommand::CommitWorktree {
+                    task_id: task.id.clone(),
+                    message: "docs: add harness notes".into(),
+                })
+                .await
+                .unwrap();
+            let committed = loop {
+                match tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                {
+                    HarnessEvent::WorktreeCommitted { commit_hash, .. } => break commit_hash,
+                    HarnessEvent::Error { context, message } => {
+                        panic!("commit error in {context}: {message}")
+                    }
+                    _ => {}
+                }
+            };
+            assert!(!committed.is_empty());
         }
     }
 
     #[tokio::test]
-    async fn runtime_mock_flow_accept_and_reject() {
+    async fn runtime_mock_flow_accept_commit_and_reject() {
         run_mock_flow(true).await;
         run_mock_flow(false).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_task_releases_pending_approval_waiter() {
+        let repo_tmp = tempfile::tempdir().unwrap();
+        let wt_tmp = tempfile::tempdir().unwrap();
+        init_repo(repo_tmp.path());
+
+        let cfg = AppConfig {
+            provider_preset: ProviderPreset::Mock,
+            default_approval_mode: ApprovalMode::RequireApproval,
+            ..AppConfig::default()
+        };
+        let (cmd_tx, ev_rx) = HarnessRuntime::spawn_with(
+            cfg,
+            Storage::open_in_memory().unwrap(),
+            GitWorktreeManager::new(wt_tmp.path().to_path_buf()),
+            false,
+        );
+
+        cmd_tx
+            .send(UiCommand::OpenRepo {
+                path: repo_tmp.path().to_path_buf(),
+            })
+            .await
+            .unwrap();
+        let task = loop {
+            if let HarnessEvent::WorktreeReady { task } = ev_rx.recv().await.unwrap() {
+                break task;
+            }
+        };
+
+        cmd_tx
+            .send(UiCommand::SendPrompt {
+                task_id: task.id.clone(),
+                content: "Wait for cancel".into(),
+                api_key: None,
+            })
+            .await
+            .unwrap();
+
+        loop {
+            if let HarnessEvent::ToolCallRequested { .. } = ev_rx.recv().await.unwrap() {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(UiCommand::CancelTask {
+                task_id: task.id.clone(),
+            })
+            .await
+            .unwrap();
+
+        let mut saw_cancelled_result = false;
+        let mut saw_completed = false;
+        while !saw_completed {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                HarnessEvent::ToolCallResult { outcome } => {
+                    if !outcome.approved && outcome.output.contains("Cancelled") {
+                        saw_cancelled_result = true;
+                    }
+                }
+                HarnessEvent::TaskCompleted { .. } => saw_completed = true,
+                _ => {}
+            }
+        }
+        assert!(saw_cancelled_result);
+        assert!(!task.worktree_path.join("HARNESS_NOTES.md").exists());
+    }
+
+    #[tokio::test]
+    async fn test_connection_mock_succeeds_instantly() {
+        let cfg = AppConfig {
+            provider_preset: ProviderPreset::Mock,
+            ..AppConfig::default()
+        };
+        let (cmd_tx, ev_rx) = HarnessRuntime::spawn_with(
+            cfg.clone(),
+            Storage::open_in_memory().unwrap(),
+            GitWorktreeManager::new(tempfile::tempdir().unwrap().path().to_path_buf()),
+            false,
+        );
+        cmd_tx
+            .send(UiCommand::TestConnection {
+                config: cfg,
+                api_key: None,
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            HarnessEvent::ConnectionTestResult {
+                ok, model_count, ..
+            } => {
+                assert!(ok);
+                assert_eq!(model_count, Some(1));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

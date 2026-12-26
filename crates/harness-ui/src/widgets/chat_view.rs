@@ -12,22 +12,34 @@ use harness_core::{
 use crate::widgets::tool_card::ToolCard;
 
 #[derive(Clone)]
+struct AssistantMsgWidgets {
+    body: gtk::Label,
+    reasoning_expander: gtk::Expander,
+    reasoning_label: gtk::Label,
+}
+
+#[derive(Clone)]
 pub struct ChatView {
     pub root: gtk::Box,
     scroller: gtk::ScrolledWindow,
     messages_box: gtk::Box,
     entry: gtk::Entry,
     send_btn: gtk::Button,
+    stop_btn: gtk::Button,
     approval_dropdown: gtk::DropDown,
     provider_pill: gtk::Label,
-    streaming_labels: Rc<RefCell<HashMap<String, gtk::Label>>>,
+    assistant_msgs: Rc<RefCell<HashMap<String, AssistantMsgWidgets>>>,
     tool_cards: Rc<RefCell<HashMap<String, ToolCard>>>,
     suppress_mode_signal: Rc<RefCell<bool>>,
     cmd_tx: UiCommandSender,
 }
 
 impl ChatView {
-    pub fn new(cmd_tx: UiCommandSender, on_send: impl Fn(String) + 'static) -> Self {
+    pub fn new(
+        cmd_tx: UiCommandSender,
+        on_send: impl Fn(String) + 'static,
+        on_cancel: impl Fn() + 'static,
+    ) -> Self {
         let on_send = Rc::new(on_send);
         let root = gtk::Box::builder()
             .orientation(Orientation::Vertical)
@@ -73,6 +85,14 @@ impl ChatView {
             .hexpand(true)
             .build();
 
+        let stop_btn = gtk::Button::builder()
+            .label("Stop")
+            .tooltip_text("Cancel active stream (Esc)")
+            .css_classes(["destructive-action"])
+            .visible(false)
+            .build();
+        stop_btn.connect_clicked(move |_| on_cancel());
+
         let send_btn = gtk::Button::builder()
             .label("Send")
             .css_classes(["suggested-action"])
@@ -101,6 +121,7 @@ impl ChatView {
         }
 
         input_row.append(&entry);
+        input_row.append(&stop_btn);
         input_row.append(&send_btn);
         composer_outer.append(&input_row);
 
@@ -161,9 +182,10 @@ impl ChatView {
             messages_box,
             entry,
             send_btn,
+            stop_btn,
             approval_dropdown,
             provider_pill,
-            streaming_labels: Rc::new(RefCell::new(HashMap::new())),
+            assistant_msgs: Rc::new(RefCell::new(HashMap::new())),
             tool_cards: Rc::new(RefCell::new(HashMap::new())),
             suppress_mode_signal,
             cmd_tx,
@@ -190,9 +212,10 @@ impl ChatView {
         box_w.append(
             &gtk::Label::builder()
                 .label(
-                    "Open a local Git repository from the sidebar to spin up an isolated worktree.\n\
-                     Tip: switch Provider to \"Offline Mock (Demo)\" in Preferences to test streaming \
-                     and Accept/Reject diff cards without an API key.",
+                    "Open a local Git repository (Ctrl+O) to spin up an isolated worktree.\n\
+                     Shortcuts: Ctrl+N new task · Ctrl+D diff pane · Ctrl+J / F12 terminal · Ctrl+, preferences · Esc stop.\n\
+                     Tip: switch Provider to \"Offline Mock (Demo)\" in Preferences to test streaming,\n\
+                     collapsible Thinking, and Accept/Reject diff cards without an API key.",
                 )
                 .justify(gtk::Justification::Center)
                 .wrap(true)
@@ -206,16 +229,12 @@ impl ChatView {
         while let Some(child) = self.messages_box.first_child() {
             self.messages_box.remove(&child);
         }
-        self.streaming_labels.borrow_mut().clear();
+        self.assistant_msgs.borrow_mut().clear();
         self.tool_cards.borrow_mut().clear();
     }
 
     pub fn update_config_badge(&self, config: &AppConfig, mode: ApprovalMode) {
-        let model_short = config
-            .model
-            .rsplit('/')
-            .next()
-            .unwrap_or(&config.model);
+        let model_short = config.model.rsplit('/').next().unwrap_or(&config.model);
         let label = format!("{} · {}", config.provider_preset.display_name(), model_short);
         self.provider_pill.set_label(&label);
 
@@ -226,10 +245,13 @@ impl ChatView {
 
     pub fn set_busy(&self, busy: bool) {
         self.send_btn.set_sensitive(!busy);
+        self.send_btn.set_visible(!busy);
+        self.stop_btn.set_visible(busy);
     }
 
     pub fn load_thread(&self, messages: &[ChatMessage], tool_calls: &[ToolCallRecord]) {
         self.clear();
+        self.set_busy(false);
         if messages.is_empty() && tool_calls.is_empty() {
             self.messages_box.append(
                 &gtk::Label::builder()
@@ -242,7 +264,18 @@ impl ChatView {
             return;
         }
         for msg in messages {
-            self.append_message(msg.role, &msg.content, Some(&msg.id));
+            if msg.role == MessageRole::User {
+                self.append_user_message(&msg.content);
+            } else {
+                let w = self.ensure_assistant_widget(&msg.id);
+                if let Some(ref reasoning) = msg.reasoning_content {
+                    if !reasoning.trim().is_empty() {
+                        w.reasoning_label.set_text(reasoning);
+                        w.reasoning_expander.set_visible(true);
+                    }
+                }
+                w.body.set_text(&msg.content);
+            }
         }
         for rec in tool_calls {
             let card = ToolCard::from_record(rec, self.cmd_tx.clone());
@@ -255,21 +288,45 @@ impl ChatView {
     }
 
     pub fn append_user_message(&self, content: &str) {
-        self.append_message(MessageRole::User, content, None);
+        let bubble = gtk::Box::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(4)
+            .halign(Align::End)
+            .css_classes(["message-bubble", "message-user"])
+            .build();
+        bubble.append(
+            &gtk::Label::builder()
+                .label("You")
+                .xalign(0.0)
+                .css_classes(["caption", "dim-label"])
+                .build(),
+        );
+        bubble.append(
+            &gtk::Label::builder()
+                .label(content)
+                .xalign(0.0)
+                .wrap(true)
+                .selectable(true)
+                .build(),
+        );
+        self.messages_box.append(&bubble);
+        self.scroll_to_bottom();
+    }
+
+    pub fn append_reasoning_delta(&self, message_id: &str, delta: &str) {
+        let w = self.ensure_assistant_widget(message_id);
+        let mut text = w.reasoning_label.text().to_string();
+        text.push_str(delta);
+        w.reasoning_label.set_text(&text);
+        w.reasoning_expander.set_visible(true);
         self.scroll_to_bottom();
     }
 
     pub fn append_text_delta(&self, message_id: &str, delta: &str) {
-        let mut map = self.streaming_labels.borrow_mut();
-        if let Some(label) = map.get(message_id) {
-            let mut text = label.text().to_string();
-            text.push_str(delta);
-            label.set_text(&text);
-        } else {
-            let label = self.append_message_inner(MessageRole::Assistant, delta);
-            map.insert(message_id.to_string(), label);
-        }
-        drop(map);
+        let w = self.ensure_assistant_widget(message_id);
+        let mut text = w.body.text().to_string();
+        text.push_str(delta);
+        w.body.set_text(&text);
         self.scroll_to_bottom();
     }
 
@@ -305,37 +362,45 @@ impl ChatView {
         self.entry.grab_focus();
     }
 
-    fn append_message(&self, role: MessageRole, content: &str, id: Option<&str>) {
-        let label = self.append_message_inner(role, content);
-        if let (Some(mid), MessageRole::Assistant) = (id, role) {
-            self.streaming_labels
-                .borrow_mut()
-                .insert(mid.to_string(), label);
+    fn ensure_assistant_widget(&self, message_id: &str) -> AssistantMsgWidgets {
+        if let Some(existing) = self.assistant_msgs.borrow().get(message_id) {
+            return existing.clone();
         }
-    }
 
-    fn append_message_inner(&self, role: MessageRole, content: &str) -> gtk::Label {
-        let is_user = role == MessageRole::User;
         let bubble = gtk::Box::builder()
             .orientation(Orientation::Vertical)
-            .spacing(4)
-            .halign(if is_user { Align::End } else { Align::Fill })
-            .css_classes(if is_user {
-                &["message-bubble", "message-user"][..]
-            } else {
-                &["message-bubble", "message-assistant"][..]
-            })
+            .spacing(6)
+            .halign(Align::Fill)
+            .css_classes(["message-bubble", "message-assistant"])
             .build();
 
-        let role_label = gtk::Label::builder()
-            .label(if is_user { "You" } else { "Fedora Harness" })
+        bubble.append(
+            &gtk::Label::builder()
+                .label("Fedora Harness")
+                .xalign(0.0)
+                .css_classes(["caption", "dim-label"])
+                .build(),
+        );
+
+        let reasoning_label = gtk::Label::builder()
+            .label("")
             .xalign(0.0)
-            .css_classes(["caption", "dim-label"])
+            .wrap(true)
+            .selectable(true)
+            .css_classes(["caption", "dim-label", "thinking-body"])
+            .margin_top(4)
             .build();
-        bubble.append(&role_label);
+        let reasoning_expander = gtk::Expander::builder()
+            .label("Thinking")
+            .expanded(false)
+            .visible(false)
+            .css_classes(["thinking-expander"])
+            .child(&reasoning_label)
+            .build();
+        bubble.append(&reasoning_expander);
 
         let body = gtk::Label::builder()
-            .label(content)
+            .label("")
             .xalign(0.0)
             .wrap(true)
             .selectable(true)
@@ -343,7 +408,16 @@ impl ChatView {
         bubble.append(&body);
 
         self.messages_box.append(&bubble);
-        body
+
+        let w = AssistantMsgWidgets {
+            body,
+            reasoning_expander,
+            reasoning_label,
+        };
+        self.assistant_msgs
+            .borrow_mut()
+            .insert(message_id.to_string(), w.clone());
+        w
     }
 
     fn scroll_to_bottom(&self) {

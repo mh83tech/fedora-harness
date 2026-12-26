@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use crate::llm::{LlmError, LlmFunctionCall, LlmProvider, LlmRequest, LlmStreamEvent, LlmToolCall};
 
 /// Deterministic offline provider for testing the full vertical slice:
-/// streaming text -> ToolCallRequested (with diff preview) -> Accept/Reject -> DiffUpdated.
+/// reasoning -> streaming text -> ToolCallRequested (with diff preview) -> Accept/Reject -> DiffUpdated.
 pub struct MockProvider;
 
 #[async_trait]
@@ -21,6 +21,9 @@ impl LlmProvider for MockProvider {
         if let Some(last) = request.messages.last() {
             if last.role == "tool" {
                 let tool_summary = last.content.as_deref().unwrap_or("");
+                let _ = tx.send(LlmStreamEvent::ReasoningDelta(
+                    "Summarizing tool execution outcome for the user.".to_string(),
+                ));
                 let chunks = [
                     "Tool step finished. ",
                     "Summary:\n",
@@ -49,6 +52,16 @@ impl LlmProvider for MockProvider {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("worktree");
+
+        let thoughts = [
+            "Inspecting isolated worktree context. ",
+            "Planning a minimal non-destructive patch to HARNESS_NOTES.md ",
+            "so the user can review the diff before accepting.",
+        ];
+        for t in thoughts {
+            let _ = tx.send(LlmStreamEvent::ReasoningDelta(t.to_string()));
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
 
         let intro = format!(
             "Analyzing isolated worktree `{wt_name}` for: \"{prompt}\"\n\n\

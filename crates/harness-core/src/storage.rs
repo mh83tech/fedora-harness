@@ -75,6 +75,7 @@ impl Storage {
                 task_id TEXT NOT NULL,
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
+                reasoning_content TEXT,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
             );
@@ -93,6 +94,10 @@ impl Storage {
             );
             "#,
         )?;
+        // Safe migration for databases created in Phase 1 before reasoning_content existed.
+        let _ = self
+            .conn
+            .execute("ALTER TABLE messages ADD COLUMN reasoning_content TEXT", []);
         Ok(())
     }
 
@@ -268,16 +273,16 @@ impl Storage {
     pub fn upsert_message(&self, msg: &ChatMessage) -> Result<(), StorageError> {
         let role = role_to_str(msg.role);
         self.conn.execute(
-            "INSERT INTO messages (id, task_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET content = excluded.content",
-            params![msg.id, msg.task_id, role, msg.content, msg.created_at],
+            "INSERT INTO messages (id, task_id, role, content, reasoning_content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET content = excluded.content, reasoning_content = excluded.reasoning_content",
+            params![msg.id, msg.task_id, role, msg.content, msg.reasoning_content, msg.created_at],
         )?;
         Ok(())
     }
 
     pub fn list_messages(&self, task_id: &str) -> Result<Vec<ChatMessage>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, task_id, role, content, created_at FROM messages WHERE task_id = ?1 ORDER BY created_at ASC, rowid ASC",
+            "SELECT id, task_id, role, content, reasoning_content, created_at FROM messages WHERE task_id = ?1 ORDER BY created_at ASC, rowid ASC",
         )?;
         let rows = stmt.query_map(params![task_id], |r| {
             let role_s: String = r.get(2)?;
@@ -286,7 +291,8 @@ impl Storage {
                 task_id: r.get(1)?,
                 role: str_to_role(&role_s),
                 content: r.get(3)?,
-                created_at: r.get(4)?,
+                reasoning_content: r.get(4)?,
+                created_at: r.get(5)?,
             })
         })?;
         let mut out = Vec::new();
@@ -409,6 +415,7 @@ mod tests {
             task_id: "t1".into(),
             role: MessageRole::User,
             content: "hello".into(),
+            reasoning_content: None,
             created_at: "2026-12-26T00:00:01Z".into(),
         };
         store.upsert_message(&msg).unwrap();

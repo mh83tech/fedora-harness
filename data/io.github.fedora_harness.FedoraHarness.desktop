@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Fedora Harness
+GenericName=Desktop Coding Agent
+Comment=Native GNOME coding agent with isolated Git worktrees and rootless Podman support
+Exec=fedora-harness
+Icon=io.github.fedora_harness.FedoraHarness
+Terminal=false
+Categories=Development;IDE;GNOME;GTK;
+Keywords=rust;gtk;gnome;coding;agent;git;podman;deepseek;
+StartupNotify=true
+StartupWMClass=io.github.fedora_harness.FedoraHarness

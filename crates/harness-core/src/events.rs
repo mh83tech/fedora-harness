@@ -79,7 +79,25 @@ pub struct ChatMessage {
     pub task_id: String,
     pub role: MessageRole,
     pub content: String,
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ChangedFile {
+    pub path: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub is_untracked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DiffSummary {
+    pub unified_diff: String,
+    pub files: Vec<ChangedFile>,
+    pub total_additions: usize,
+    pub total_deletions: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,12 +146,22 @@ pub enum HarnessEvent {
     WorktreeReady {
         task: TaskSummary,
     },
+    WorktreeCommitted {
+        task_id: String,
+        commit_hash: String,
+        message: String,
+    },
     ThreadLoaded {
         task: TaskSummary,
         backend: ExecutionBackend,
         messages: Vec<ChatMessage>,
         tool_calls: Vec<ToolCallRecord>,
-        diff: String,
+        diff: DiffSummary,
+    },
+    ReasoningDelta {
+        task_id: String,
+        message_id: String,
+        delta: String,
     },
     TextDelta {
         task_id: String,
@@ -148,7 +176,13 @@ pub enum HarnessEvent {
     },
     DiffUpdated {
         task_id: String,
-        unified_diff: String,
+        diff: DiffSummary,
+    },
+    ConnectionTestResult {
+        ok: bool,
+        message: String,
+        latency_ms: u64,
+        model_count: Option<usize>,
     },
     TaskCompleted {
         task_id: String,
@@ -177,10 +211,17 @@ pub enum UiCommand {
     RemoveTaskWorktree {
         task_id: String,
     },
+    CommitWorktree {
+        task_id: String,
+        message: String,
+    },
     SendPrompt {
         task_id: String,
         content: String,
         api_key: Option<String>,
+    },
+    CancelTask {
+        task_id: String,
     },
     ResolveToolCall {
         call_id: String,
@@ -199,6 +240,10 @@ pub enum UiCommand {
     RefreshDiff {
         task_id: String,
     },
+    TestConnection {
+        config: AppConfig,
+        api_key: Option<String>,
+    },
 }
 
 #[cfg(test)]
@@ -209,6 +254,11 @@ mod tests {
     #[test]
     fn harness_event_json_round_trip() {
         let events = vec![
+            HarnessEvent::ReasoningDelta {
+                task_id: "t1".into(),
+                message_id: "m1".into(),
+                delta: "Inspecting worktree...".into(),
+            },
             HarnessEvent::TextDelta {
                 task_id: "t1".into(),
                 message_id: "m1".into(),
@@ -236,7 +286,28 @@ mod tests {
             },
             HarnessEvent::DiffUpdated {
                 task_id: "t1".into(),
-                unified_diff: "diff --git a/a b/a\n".into(),
+                diff: DiffSummary {
+                    unified_diff: "diff --git a/a b/a\n".into(),
+                    files: vec![ChangedFile {
+                        path: "a".into(),
+                        additions: 1,
+                        deletions: 0,
+                        is_untracked: false,
+                    }],
+                    total_additions: 1,
+                    total_deletions: 0,
+                },
+            },
+            HarnessEvent::WorktreeCommitted {
+                task_id: "t1".into(),
+                commit_hash: "abc1234".into(),
+                message: "feat: update".into(),
+            },
+            HarnessEvent::ConnectionTestResult {
+                ok: true,
+                message: "Connected".into(),
+                latency_ms: 42,
+                model_count: Some(12),
             },
             HarnessEvent::TaskCompleted {
                 task_id: "t1".into(),

@@ -81,8 +81,12 @@ Keep gtk-rs features capped at `gtk4` `v4_14`, `libadwaita` `v1_5`, `sourceview5
 # Type-check workspace
 cargo check --workspace
 
+# Lint workspace
+cargo clippy --workspace --all-targets
+
 # Run unit & integration tests (event protocol, approval gate, patch safety,
-# Podman args, HostRunner, real-repo Git worktree lifecycle, MockProvider flow)
+# Podman args, HostRunner, real-repo Git worktree lifecycle & commit,
+# local fake-SSE HTTP server + bearer auth + 401 parsing, MockProvider accept/reject/cancel)
 cargo test --workspace
 
 # Build binary
@@ -91,3 +95,19 @@ cargo build --workspace
 # Headless GUI smoke test (must stay alive with zero GTK/Adwaita criticals)
 xvfb-run -a env G_DEBUG=fatal-criticals RUST_LOG=info timeout 5s ./target/debug/fedora-harness
 ```
+
+## Keyboard Shortcuts
+
+- `Ctrl+O` — Open Git repository
+- `Ctrl+N` — New isolated worktree task (with name prompt)
+- `Ctrl+D` — Toggle `GtkSourceView 5` unified diff pane
+- `Ctrl+J` / `F12` — Toggle embedded `VTE4` terminal drawer
+- `Ctrl+,` — Open Preferences (provider presets, keyring API key, Test Connection, Podman toggle)
+- `Esc` — Cancel active LLM stream / pending approval waiter
+
+## Desktop & RPM Assets
+
+- `data/io.github.fedora_harness.FedoraHarness.desktop`
+- `data/io.github.fedora_harness.FedoraHarness.metainfo.xml`
+- `data/icons/hicolor/scalable/apps/io.github.fedora_harness.FedoraHarness.svg`
+- `packaging/fedora-harness.spec` (v0.2.0)
