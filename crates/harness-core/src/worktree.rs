@@ -15,6 +15,8 @@ pub enum WorktreeError {
     GitFailed { args: String, stderr: String },
     #[error("nothing to commit in worktree")]
     NothingToCommit,
+    #[error("invalid path inside worktree: {0}")]
+    InvalidPath(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -181,6 +183,65 @@ impl GitWorktreeManager {
         let sha = run_git(worktree_path, &["rev-parse", "--short", "HEAD"])?;
         Ok(sha.trim().to_string())
     }
+
+    /// Reverts a single modified or untracked file strictly inside the isolated worktree.
+    pub fn revert_file(
+        &self,
+        worktree_path: &Path,
+        rel_path: &str,
+    ) -> Result<String, WorktreeError> {
+        let safe_target = crate::tools::patch::resolve_safe_path(worktree_path, rel_path)
+            .map_err(|e| WorktreeError::InvalidPath(e.to_string()))?;
+
+        let tracked = Command::new("git")
+            .arg("-C")
+            .arg(worktree_path)
+            .args(["ls-files", "--error-unmatch", "--", rel_path])
+            .output()?;
+
+        if tracked.status.success() {
+            let _ = run_git(worktree_path, &["reset", "HEAD", "--", rel_path]);
+            run_git(worktree_path, &["checkout", "HEAD", "--", rel_path])?;
+            Ok(format!("Reverted tracked file {rel_path}"))
+        } else if safe_target.exists() {
+            fs::remove_file(&safe_target)?;
+            Ok(format!("Removed untracked file {rel_path}"))
+        } else {
+            Ok(format!("Nothing to revert for {rel_path}"))
+        }
+    }
+}
+
+/// Extracts a single file's section from a combined unified diff string.
+pub fn extract_file_diff(unified_diff: &str, target_path: &str) -> String {
+    let target = target_path.trim().trim_start_matches("./");
+    let mut sections: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+
+    for (idx, _) in unified_diff.match_indices("diff --git ") {
+        if idx > start {
+            sections.push(&unified_diff[start..idx]);
+        }
+        start = idx;
+    }
+    if start < unified_diff.len() {
+        sections.push(&unified_diff[start..]);
+    }
+
+    let expected_a = format!("a/{target}");
+    let expected_b = format!("b/{target}");
+    for sec in sections {
+        let first_line = sec.lines().next().unwrap_or("");
+        if let Some(rest) = first_line.strip_prefix("diff --git ") {
+            let mut parts = rest.split_whitespace();
+            let a = parts.next().unwrap_or("");
+            let b = parts.next().unwrap_or("");
+            if a == expected_a || b == expected_b {
+                return sec.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 pub fn format_new_file_diff(rel_path: &str, content: &str) -> String {
@@ -402,5 +463,41 @@ mod tests {
         assert_eq!(s.files[0].path, "foo.rs");
         assert_eq!(s.total_additions, 2);
         assert_eq!(s.total_deletions, 1);
+    }
+
+    #[test]
+    fn revert_file_handles_tracked_untracked_and_rejects_escape() {
+        let repo_tmp = tempfile::tempdir().unwrap();
+        let wt_tmp = tempfile::tempdir().unwrap();
+        init_sample_repo(repo_tmp.path());
+
+        let mgr = GitWorktreeManager::new(wt_tmp.path().to_path_buf());
+        let root = GitWorktreeManager::ensure_git_repo(repo_tmp.path()).unwrap();
+        let wt = mgr.add_worktree(&root, "repo-rev", "revert-test", None).unwrap();
+
+        fs::write(wt.worktree_path.join("README.md"), "dirty edit\n").unwrap();
+        fs::write(wt.worktree_path.join("TEMP.txt"), "untracked\n").unwrap();
+
+        let combined = mgr.diff_unified(&wt.worktree_path).unwrap();
+        let only_readme = extract_file_diff(&combined, "README.md");
+        assert!(only_readme.contains("dirty edit"));
+        assert!(!only_readme.contains("TEMP.txt"));
+        let only_temp = extract_file_diff(&combined, "TEMP.txt");
+        assert!(only_temp.contains("+untracked"));
+        assert!(!only_temp.contains("dirty edit"));
+
+        assert!(matches!(
+            mgr.revert_file(&wt.worktree_path, "../escape.txt"),
+            Err(WorktreeError::InvalidPath(_))
+        ));
+
+        mgr.revert_file(&wt.worktree_path, "README.md").unwrap();
+        assert_eq!(
+            fs::read_to_string(wt.worktree_path.join("README.md")).unwrap(),
+            "# Sample\nInitial line\n"
+        );
+
+        mgr.revert_file(&wt.worktree_path, "TEMP.txt").unwrap();
+        assert!(!wt.worktree_path.join("TEMP.txt").exists());
     }
 }

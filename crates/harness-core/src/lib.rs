@@ -13,4 +13,4 @@ pub use events::{
 };
 pub use runtime::{HarnessEventReceiver, HarnessRuntime, UiCommandSender};
 pub use storage::Storage;
-pub use worktree::{GitWorktreeManager, WorktreeEntry, WorktreeInfo};
+pub use worktree::{extract_file_diff, GitWorktreeManager, WorktreeEntry, WorktreeInfo};

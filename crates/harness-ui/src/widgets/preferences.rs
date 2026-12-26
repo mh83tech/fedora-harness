@@ -193,6 +193,7 @@ pub fn present_preferences_dialog(
                 model: mr.text().to_string(),
                 default_approval_mode: base_cfg.default_approval_mode,
                 default_podman_image: base_cfg.default_podman_image.clone(),
+                max_tool_rounds: base_cfg.max_tool_rounds,
             };
             let typed_key = kr.text().to_string();
             let tx_c = tx.clone();
@@ -274,6 +275,7 @@ pub fn present_preferences_dialog(
                 model: mr.text().to_string(),
                 default_approval_mode: base_cfg.default_approval_mode,
                 default_podman_image: img.text().to_string(),
+                max_tool_rounds: base_cfg.max_tool_rounds,
             };
             let _ = tx.try_send(UiCommand::UpdateConfig { config: new_cfg });
 

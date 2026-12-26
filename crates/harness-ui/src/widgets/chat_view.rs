@@ -13,7 +13,9 @@ use crate::widgets::tool_card::ToolCard;
 
 #[derive(Clone)]
 struct AssistantMsgWidgets {
-    body: gtk::Label,
+    content_box: gtk::Box,
+    body_text: Rc<RefCell<String>>,
+    live_label: gtk::Label,
     reasoning_expander: gtk::Expander,
     reasoning_label: gtk::Label,
 }
@@ -274,7 +276,8 @@ impl ChatView {
                         w.reasoning_expander.set_visible(true);
                     }
                 }
-                w.body.set_text(&msg.content);
+                *w.body_text.borrow_mut() = msg.content.clone();
+                render_rich_content(&w.content_box, &msg.content);
             }
         }
         for rec in tool_calls {
@@ -324,10 +327,21 @@ impl ChatView {
 
     pub fn append_text_delta(&self, message_id: &str, delta: &str) {
         let w = self.ensure_assistant_widget(message_id);
-        let mut text = w.body.text().to_string();
-        text.push_str(delta);
-        w.body.set_text(&text);
+        let mut buf = w.body_text.borrow_mut();
+        buf.push_str(delta);
+        w.live_label.set_text(&buf);
+        drop(buf);
         self.scroll_to_bottom();
+    }
+
+    /// Re-renders streamed assistant messages containing fenced code blocks into native GTK4 cards.
+    pub fn finalize_active_messages(&self) {
+        for w in self.assistant_msgs.borrow().values() {
+            let text = w.body_text.borrow().clone();
+            if text.contains("```") {
+                render_rich_content(&w.content_box, &text);
+            }
+        }
     }
 
     pub fn append_tool_request(&self, req: &ToolCallRequest) {
@@ -399,18 +413,25 @@ impl ChatView {
             .build();
         bubble.append(&reasoning_expander);
 
-        let body = gtk::Label::builder()
+        let content_box = gtk::Box::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(8)
+            .build();
+        let live_label = gtk::Label::builder()
             .label("")
             .xalign(0.0)
             .wrap(true)
             .selectable(true)
             .build();
-        bubble.append(&body);
+        content_box.append(&live_label);
+        bubble.append(&content_box);
 
         self.messages_box.append(&bubble);
 
         let w = AssistantMsgWidgets {
-            body,
+            content_box,
+            body_text: Rc::new(RefCell::new(String::new())),
+            live_label,
             reasoning_expander,
             reasoning_label,
         };
@@ -427,4 +448,106 @@ impl ChatView {
             adj.set_value(max);
         });
     }
+}
+
+/// Pure-GTK4 markdown renderer splitting prose and triple-backtick fenced code blocks
+/// into selectable labels and native copyable code cards (no WebKit / HTML).
+fn render_rich_content(container: &gtk::Box, markdown: &str) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+
+    let mut in_code = false;
+    let mut code_lang = String::new();
+    let mut buf = String::new();
+
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if in_code {
+                append_code_card(container, &code_lang, buf.trim_end_matches('\n'));
+                buf.clear();
+                code_lang.clear();
+                in_code = false;
+            } else {
+                if !buf.trim().is_empty() {
+                    append_prose(container, buf.trim());
+                }
+                buf.clear();
+                code_lang = rest.trim().to_string();
+                in_code = true;
+            }
+        } else {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+
+    if in_code {
+        if !buf.is_empty() {
+            append_code_card(container, &code_lang, buf.trim_end_matches('\n'));
+        }
+    } else if !buf.trim().is_empty() {
+        append_prose(container, buf.trim());
+    }
+}
+
+fn append_prose(container: &gtk::Box, text: &str) {
+    container.append(
+        &gtk::Label::builder()
+            .label(text)
+            .xalign(0.0)
+            .wrap(true)
+            .selectable(true)
+            .build(),
+    );
+}
+
+fn append_code_card(container: &gtk::Box, lang: &str, code: &str) {
+    let card = gtk::Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .css_classes(["code-block"])
+        .build();
+
+    let header = gtk::Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    header.append(
+        &gtk::Label::builder()
+            .label(if lang.is_empty() { "code" } else { lang })
+            .xalign(0.0)
+            .hexpand(true)
+            .css_classes(["caption", "dim-label", "monospace"])
+            .build(),
+    );
+
+    let copy_btn = gtk::Button::builder()
+        .icon_name("edit-copy-symbolic")
+        .tooltip_text("Copy code block")
+        .css_classes(["flat", "circular"])
+        .build();
+    let code_owned = code.to_string();
+    copy_btn.connect_clicked(move |_| {
+        if let Some(display) = gtk::gdk::Display::default() {
+            display.clipboard().set_text(&code_owned);
+        }
+    });
+    header.append(&copy_btn);
+    card.append(&header);
+
+    let code_label = gtk::Label::builder()
+        .label(code)
+        .xalign(0.0)
+        .selectable(true)
+        .css_classes(["monospace", "caption"])
+        .build();
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .child(&code_label)
+        .build();
+    card.append(&scroller);
+    container.append(&card);
 }

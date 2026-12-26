@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  fedora-41:
+    name: Build, Lint, Test & Smoke Check (Fedora 41)
+    runs-on: ubuntu-latest
+    container:
+      image: registry.fedoraproject.org/fedora:41
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Fedora system dependencies
+        run: |
+          dnf install -y \
+            git gcc pkgconf-pkg-config podman curl \
+            desktop-file-utils libappstream-glib \
+            gtk4-devel libadwaita-devel gtksourceview5-devel \
+            vte291-gtk4-devel libsecret-devel openssl-devel sqlite-devel \
+            xorg-x11-server-Xvfb mesa-dri-drivers
+
+      - name: Install Rust stable toolchain via rustup
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --component clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustc" --version
+          "$HOME/.cargo/bin/cargo" --version
+
+      - name: Verify pkg-config GTK4/GNOME versions
+        run: |
+          pkg-config --modversion gtk4 libadwaita-1 gtksourceview-5 vte-2.91-gtk4 libsecret-1
+
+      - name: Validate desktop and AppStream metadata
+        run: |
+          desktop-file-validate data/io.github.fedora_harness.FedoraHarness.desktop
+          appstream-util validate-relax --nonet data/io.github.fedora_harness.FedoraHarness.metainfo.xml
+
+      - name: Clippy lint check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit & integration tests
+        run: cargo test --workspace
+
+      - name: Build fedora-harness binary
+        run: cargo build --workspace
+
+      - name: Headless GTK4/libadwaita smoke check
+        run: |
+          xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 G_DEBUG=fatal-criticals RUST_LOG=info \
+            timeout 5s ./target/debug/fedora-harness; ec=$?
+          echo "Smoke check exit code: $ec"
+          test "$ec" -eq 124

@@ -160,6 +160,10 @@ impl ExecutionBackend {
     }
 }
 
+fn default_max_tool_rounds() -> usize {
+    8
+}
+
 /// Application configuration persisted under XDG config dir.
 ///
 /// SECURITY: Never add API keys, bearer tokens, or credentials to this struct.
@@ -171,6 +175,8 @@ pub struct AppConfig {
     pub model: String,
     pub default_approval_mode: ApprovalMode,
     pub default_podman_image: String,
+    #[serde(default = "default_max_tool_rounds")]
+    pub max_tool_rounds: usize,
 }
 
 impl Default for AppConfig {
@@ -182,6 +188,7 @@ impl Default for AppConfig {
             model: d.default_model.to_string(),
             default_approval_mode: ApprovalMode::RequireApproval,
             default_podman_image: DEFAULT_PODMAN_IMAGE.to_string(),
+            max_tool_rounds: default_max_tool_rounds(),
         }
     }
 }

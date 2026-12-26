@@ -60,6 +60,16 @@ impl HarnessWindow {
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&window_title));
 
+        let menu = gio::Menu::new();
+        menu.append(Some("Preferences"), Some("win.preferences"));
+        menu.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
+        menu.append(Some("About Fedora Harness"), Some("win.about"));
+        let menu_btn = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Main menu")
+            .menu_model(&menu)
+            .build();
+
         let term_toggle = gtk::ToggleButton::builder()
             .icon_name("utilities-terminal-symbolic")
             .tooltip_text("Toggle VTE4 terminal drawer (Ctrl+J / F12)")
@@ -70,12 +80,8 @@ impl HarnessWindow {
             .tooltip_text("Toggle unified diff pane (Ctrl+D)")
             .active(true)
             .build();
-        let prefs_btn = gtk::Button::builder()
-            .icon_name("preferences-system-symbolic")
-            .tooltip_text("Preferences (Ctrl+,)")
-            .build();
 
-        header.pack_end(&prefs_btn);
+        header.pack_end(&menu_btn);
         header.pack_end(&diff_toggle);
         header.pack_end(&term_toggle);
 
@@ -156,9 +162,12 @@ impl HarnessWindow {
         let diff_pane = {
             let tx_ref = cmd_tx.clone();
             let tx_com = cmd_tx.clone();
+            let tx_rev = cmd_tx.clone();
             let st_ref = Rc::clone(&state);
             let st_com = Rc::clone(&state);
+            let st_rev = Rc::clone(&state);
             DiffPane::new(
+                &window,
                 move || {
                     if let Some(tid) = st_ref.borrow().active_task_id.clone() {
                         let _ = tx_ref.try_send(UiCommand::RefreshDiff { task_id: tid });
@@ -170,6 +179,11 @@ impl HarnessWindow {
                             task_id: tid,
                             message,
                         });
+                    }
+                },
+                move |path| {
+                    if let Some(tid) = st_rev.borrow().active_task_id.clone() {
+                        let _ = tx_rev.try_send(UiCommand::RevertFile { task_id: tid, path });
                     }
                 },
             )
@@ -232,13 +246,8 @@ impl HarnessWindow {
             }
         };
 
-        {
-            let cb = open_prefs.clone();
-            prefs_btn.connect_clicked(move |_| cb());
-        }
-
-        // Register native GNOME keyboard shortcuts
-        register_shortcuts(
+        // Register native GNOME actions & keyboard shortcuts
+        register_actions(
             app,
             &window,
             &state,
@@ -285,7 +294,7 @@ impl HarnessWindow {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn register_shortcuts(
+fn register_actions(
     app: &adw::Application,
     window: &adw::ApplicationWindow,
     state: &Rc<RefCell<UiState>>,
@@ -362,6 +371,55 @@ fn register_shortcuts(
     act_cancel.connect_activate(move |_, _| cancel_active());
     window.add_action(&act_cancel);
     app.set_accels_for_action("win.cancel-stream", &["Escape"]);
+
+    let act_shortcuts = gio::SimpleAction::new("shortcuts", None);
+    {
+        let win = window.clone();
+        act_shortcuts.connect_activate(move |_, _| {
+            let body = "Ctrl+O       Open Git repository\n\
+                        Ctrl+N       New isolated worktree task\n\
+                        Ctrl+D       Toggle unified diff pane\n\
+                        Ctrl+J / F12 Toggle VTE4 terminal drawer\n\
+                        Ctrl+,       Open Preferences\n\
+                        Esc          Cancel active stream";
+            let label = gtk::Label::builder()
+                .label(body)
+                .xalign(0.0)
+                .css_classes(["monospace"])
+                .build();
+            let dialog = adw::AlertDialog::builder()
+                .heading("Keyboard Shortcuts")
+                .extra_child(&label)
+                .default_response("close")
+                .close_response("close")
+                .build();
+            dialog.add_response("close", "Close");
+            dialog.present(Some(&win));
+        });
+    }
+    window.add_action(&act_shortcuts);
+
+    let act_about = gio::SimpleAction::new("about", None);
+    {
+        let win = window.clone();
+        act_about.connect_activate(move |_, _| {
+            let about = adw::AboutDialog::builder()
+                .application_name("Fedora Harness")
+                .application_icon("io.github.fedora_harness.FedoraHarness")
+                .version(env!("CARGO_PKG_VERSION"))
+                .developer_name("Fedora Harness Contributors")
+                .license_type(gtk::License::MitX11)
+                .website("https://github.com/mh83tech/fedora-harness")
+                .issue_url("https://github.com/mh83tech/fedora-harness/issues")
+                .comments(
+                    "Native GTK4/libadwaita coding agent for Fedora Linux.\n\
+                     Default model: Fireworks AI DeepSeek V4.1 Flash 1214 Flex.",
+                )
+                .build();
+            about.present(Some(&win));
+        });
+    }
+    window.add_action(&act_about);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,6 +469,9 @@ fn handle_event(
             toasts.add_toast(adw::Toast::new(&format!(
                 "Committed {commit_hash}: {short_msg}"
             )));
+        }
+        HarnessEvent::FileReverted { path, .. } => {
+            toasts.add_toast(adw::Toast::new(&format!("Reverted {path}")));
         }
         HarnessEvent::ThreadLoaded {
             task,
@@ -485,6 +546,7 @@ fn handle_event(
         }
         HarnessEvent::TaskCompleted { task_id } => {
             if state.borrow().active_task_id.as_deref() == Some(task_id.as_str()) {
+                chat_view.finalize_active_messages();
                 chat_view.set_busy(false);
             }
         }
@@ -516,6 +578,11 @@ fn install_css() {
         .thinking-body {
             font-style: italic;
         }
+        .code-block {
+            padding: 8px 10px;
+            border-radius: 8px;
+            background: alpha(currentColor, 0.07);
+        }
         .tool-card {
             padding: 12px 14px;
             border-radius: 12px;
@@ -524,6 +591,10 @@ fn install_css() {
             padding: 2px 8px;
             border-radius: 999px;
             font-weight: 600;
+        }
+        .file-pill-active {
+            background: alpha(@accent_bg_color, 0.28);
+            color: @accent_color;
         }
         .status-pending {
             background: alpha(@warning_color, 0.22);

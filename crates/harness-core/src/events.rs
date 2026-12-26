@@ -151,6 +151,10 @@ pub enum HarnessEvent {
         commit_hash: String,
         message: String,
     },
+    FileReverted {
+        task_id: String,
+        path: String,
+    },
     ThreadLoaded {
         task: TaskSummary,
         backend: ExecutionBackend,
@@ -214,6 +218,10 @@ pub enum UiCommand {
     CommitWorktree {
         task_id: String,
         message: String,
+    },
+    RevertFile {
+        task_id: String,
+        path: String,
     },
     SendPrompt {
         task_id: String,
@@ -302,6 +310,10 @@ mod tests {
                 task_id: "t1".into(),
                 commit_hash: "abc1234".into(),
                 message: "feat: update".into(),
+            },
+            HarnessEvent::FileReverted {
+                task_id: "t1".into(),
+                path: "src/main.rs".into(),
             },
             HarnessEvent::ConnectionTestResult {
                 ok: true,

@@ -1,14 +1,14 @@
 Name:           fedora-harness
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Native GNOME desktop coding agent for Fedora Linux
 
 License:        MIT
-URL:            https://github.com/example/fedora-harness
-Source0:        %{name}-%{version}.tar.gz
+URL:            https://github.com/mh83tech/fedora-harness
+Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
 
 BuildRequires:  cargo
-BuildRequires:  rust >= 1.80
+BuildRequires:  rust >= 1.92
 BuildRequires:  gcc
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  desktop-file-utils
@@ -58,13 +58,17 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.fedora_harn
 appstream-util validate-relax --nonet %{buildroot}%{_datadir}/metainfo/io.github.fedora_harness.FedoraHarness.metainfo.xml
 
 %files
-%doc AGENTS.md
+%license LICENSE
+%doc README.md AGENTS.md
 %{_bindir}/fedora-harness
 %{_datadir}/applications/io.github.fedora_harness.FedoraHarness.desktop
 %{_datadir}/metainfo/io.github.fedora_harness.FedoraHarness.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/io.github.fedora_harness.FedoraHarness.svg
 
 %changelog
+* Sat Dec 26 2026 Fedora Harness Contributors <dev@fedoraproject.org> - 0.3.0-1
+- Phase 3: list_dir tool, per-file diff filter and revert, code-block cards,
+  About dialog, SRPM build script, and Fedora 41 CI workflow
 * Sat Dec 26 2026 Fedora Harness Maintainers <maintainers@example.com> - 0.2.0-1
 - Phase 2: reasoning view, stream cancellation, diff pills, worktree commit,
   endpoint connection test, keyboard shortcuts, and desktop integration assets

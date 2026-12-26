@@ -15,9 +15,24 @@ use crate::tools::runner::runner_for_backend;
 
 const MAX_READ_BYTES: usize = 128 * 1024;
 const MAX_SEARCH_MATCHES: usize = 100;
+const MAX_LIST_ENTRIES: usize = 200;
 
 pub fn tool_definitions() -> Value {
     json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "description": "List files and directories inside the active task worktree.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Optional relative directory path (default '.')" },
+                        "max_depth": { "type": "integer", "description": "Traversal depth from 1 to 4 (default 2)" }
+                    }
+                }
+            }
+        },
         {
             "type": "function",
             "function": {
@@ -83,6 +98,13 @@ pub fn tool_definitions() -> Value {
 
 pub fn summarize_tool_call(tool_name: &str, args: &Value) -> String {
     match tool_name {
+        "list_dir" => format!(
+            "List {}",
+            args.get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".")
+        ),
         "read_file" => format!(
             "Read {}",
             args.get("path").and_then(Value::as_str).unwrap_or("file")
@@ -132,6 +154,30 @@ impl ToolExecutor {
         args: &Value,
     ) -> Result<String, String> {
         match tool_name {
+            "list_dir" => {
+                let rel = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or(".");
+                let max_depth = args
+                    .get("max_depth")
+                    .and_then(Value::as_u64)
+                    .map(|d| d.clamp(1, 4) as usize)
+                    .unwrap_or(2);
+                let start = if rel.is_empty() || rel == "." {
+                    worktree.to_path_buf()
+                } else {
+                    resolve_safe_path(worktree, rel).map_err(|e| e.to_string())?
+                };
+                if !start.is_dir() {
+                    return Err(format!("not a directory: {rel}"));
+                }
+                let root = worktree.to_path_buf();
+                tokio::task::spawn_blocking(move || list_dir_entries(&root, &start, max_depth))
+                    .await
+                    .map_err(|e| e.to_string())
+            }
             "read_file" => {
                 let rel = args
                     .get("path")
@@ -183,6 +229,42 @@ impl ToolExecutor {
             }
             other => Err(format!("unknown tool: {other}")),
         }
+    }
+}
+
+fn list_dir_entries(root: &Path, start: &Path, max_depth: usize) -> String {
+    let mut entries = Vec::new();
+    for entry in WalkDir::new(start)
+        .min_depth(1)
+        .max_depth(max_depth)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            name != ".git" && name != "target" && name != "node_modules"
+        })
+        .flatten()
+    {
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .to_string();
+        if entry.file_type().is_dir() {
+            entries.push(format!("{rel}/"));
+        } else {
+            entries.push(rel);
+        }
+        if entries.len() >= MAX_LIST_ENTRIES {
+            entries.push("...[limit reached]".to_string());
+            break;
+        }
+    }
+    if entries.is_empty() {
+        "(empty directory)".to_string()
+    } else {
+        entries.join("\n")
     }
 }
 

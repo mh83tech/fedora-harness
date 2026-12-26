@@ -105,9 +105,21 @@ xvfb-run -a env G_DEBUG=fatal-criticals RUST_LOG=info timeout 5s ./target/debug/
 - `Ctrl+,` — Open Preferences (provider presets, keyring API key, Test Connection, Podman toggle)
 - `Esc` — Cancel active LLM stream / pending approval waiter
 
-## Desktop & RPM Assets
+## Desktop, Packaging & CI Assets
 
+- `.github/workflows/ci.yml` — Real `registry.fedoraproject.org/fedora:41` container CI (`dnf`, `pkg-config`, `desktop-file-validate`, `appstream-util`, `clippy`, `test`, `build`, `xvfb-run` smoke check)
 - `data/io.github.fedora_harness.FedoraHarness.desktop`
-- `data/io.github.fedora_harness.FedoraHarness.metainfo.xml`
+- `data/io.github.fedora_harness.FedoraHarness.metainfo.xml` (`0.3.0`)
 - `data/icons/hicolor/scalable/apps/io.github.fedora_harness.FedoraHarness.svg`
-- `packaging/fedora-harness.spec` (v0.2.0)
+- `packaging/fedora-harness.spec` (`0.3.0`, Rust >= 1.92)
+- `scripts/build-srpm.sh` — Builds an SRPM via `git archive` + `rpmbuild -bs`
+- `LICENSE` (MIT) & `README.md`
+
+## Phase 3 Core/UI Additions
+
+- Read-only `list_dir` tool (safe worktree containment, capped at 200 entries)
+- Configurable `AppConfig::max_tool_rounds` (default `8`, clamped `1..=16`)
+- `GitWorktreeManager::revert_file` + pure `extract_file_diff` helper
+- Clickable per-file diff filter pills, **Copy Diff**, and **Revert File** (`AdwAlertDialog` confirm)
+- Pure-GTK4 fenced code-block cards with **Copy** button in assistant messages
+- Primary menu with **Preferences**, **Keyboard Shortcuts**, and `AdwAboutDialog`

@@ -120,6 +120,9 @@ async fn run_loop(
             UiCommand::CommitWorktree { task_id, message } => {
                 handle_commit_worktree(&state, &task_id, &message, &ev_tx).await;
             }
+            UiCommand::RevertFile { task_id, path } => {
+                handle_revert_file(&state, &task_id, &path, &ev_tx).await;
+            }
             UiCommand::SetApprovalMode { mode } => {
                 if let Ok(mut s) = state.lock() {
                     s.gate.set_mode(mode);
@@ -433,6 +436,42 @@ async fn handle_commit_worktree(
     }
 }
 
+async fn handle_revert_file(
+    state: &Arc<Mutex<SharedState>>,
+    task_id: &str,
+    path: &str,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let target = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        s.storage
+            .get_task(task_id)
+            .ok()
+            .flatten()
+            .map(|t| (t, s.worktrees.clone()))
+    };
+    let Some((task, mgr)) = target else {
+        send_error(ev_tx, "revert", "Task not found").await;
+        return;
+    };
+
+    match mgr.revert_file(&task.worktree_path, path) {
+        Ok(_) => {
+            let _ = ev_tx
+                .send(HarnessEvent::FileReverted {
+                    task_id: task_id.to_string(),
+                    path: path.to_string(),
+                })
+                .await;
+            emit_diff(state, task_id, ev_tx).await;
+        }
+        Err(e) => send_error(ev_tx, "revert", e.to_string()).await,
+    }
+}
+
 async fn handle_select_task(
     state: &Arc<Mutex<SharedState>>,
     task_id: &str,
@@ -627,7 +666,7 @@ async fn run_agent_turn(
         });
     }
 
-    let max_rounds = 4usize;
+    let max_rounds = config.max_tool_rounds.clamp(1, 16);
     for _round in 0..max_rounds {
         let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
         let req = LlmRequest {
@@ -1201,5 +1240,166 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_length: usize = 0;
+
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&buf[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    header_end = Some(pos + 4);
+                }
+            }
+            if let Some(hend) = header_end {
+                if buf.len() >= hend + content_length {
+                    break;
+                }
+            }
+        }
+        let hend = header_end.unwrap_or(0);
+        String::from_utf8_lossy(&buf[hend..]).to_string()
+    }
+
+    #[tokio::test]
+    async fn runtime_live_http_multi_turn_deepseek_reasoning_loop() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let repo_tmp = tempfile::tempdir().unwrap();
+        let wt_tmp = tempfile::tempdir().unwrap();
+        init_repo(repo_tmp.path());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Turn 1: emit DeepSeek reasoning_content + read_file tool call
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let body1 = read_http_request(&mut sock1).await;
+            let req1: Value = serde_json::from_str(&body1).expect("valid turn 1 json");
+            assert!(req1["tools"].as_array().unwrap().iter().any(|t| {
+                t["function"]["name"] == "list_dir"
+            }));
+
+            let sse1 = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Need to inspect README.md first.\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Reading README.md...\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_r1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            sock1.write_all(sse1.as_bytes()).await.unwrap();
+            let _ = sock1.shutdown().await;
+            drop(sock1);
+
+            // Turn 2: verify reasoning_content + tool_calls + tool result are preserved
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let body2 = read_http_request(&mut sock2).await;
+            let req2: Value = serde_json::from_str(&body2).expect("valid turn 2 json");
+            let msgs = req2["messages"].as_array().expect("messages array");
+
+            let has_preserved_reasoning = msgs.iter().any(|m| {
+                m["role"] == "assistant"
+                    && m["reasoning_content"]
+                        .as_str()
+                        .map(|s| s.contains("Need to inspect README.md first."))
+                        .unwrap_or(false)
+                    && m["tool_calls"].is_array()
+            });
+            assert!(
+                has_preserved_reasoning,
+                "assistant reasoning_content + tool_calls must be preserved on turn 2: {req2}"
+            );
+
+            let has_tool_result = msgs.iter().any(|m| {
+                m["role"] == "tool"
+                    && m["tool_call_id"] == "call_r1"
+                    && m["content"].as_str().unwrap_or("").contains("# Demo")
+            });
+            assert!(
+                has_tool_result,
+                "tool output for README.md must be sent on turn 2: {req2}"
+            );
+
+            let sse2 = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"README.md contains # Demo.\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            sock2.write_all(sse2.as_bytes()).await.unwrap();
+            let _ = sock2.shutdown().await;
+        });
+
+        let cfg = AppConfig {
+            provider_preset: ProviderPreset::Custom,
+            base_url: format!("http://{addr}/v1"),
+            model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex".into(),
+            default_approval_mode: ApprovalMode::ReadOnly,
+            ..AppConfig::default()
+        };
+        let (cmd_tx, ev_rx) = HarnessRuntime::spawn_with(
+            cfg,
+            Storage::open_in_memory().unwrap(),
+            GitWorktreeManager::new(wt_tmp.path().to_path_buf()),
+            false,
+        );
+
+        cmd_tx
+            .send(UiCommand::OpenRepo {
+                path: repo_tmp.path().to_path_buf(),
+            })
+            .await
+            .unwrap();
+        let task = loop {
+            if let HarnessEvent::WorktreeReady { task } = ev_rx.recv().await.unwrap() {
+                break task;
+            }
+        };
+
+        cmd_tx
+            .send(UiCommand::SendPrompt {
+                task_id: task.id.clone(),
+                content: "Summarize README.md".into(),
+                api_key: None,
+            })
+            .await
+            .unwrap();
+
+        let mut full_text = String::new();
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                HarnessEvent::TextDelta { delta, .. } => full_text.push_str(&delta),
+                HarnessEvent::TaskCompleted { .. } => break,
+                HarnessEvent::Error { context, message } => {
+                    panic!("unexpected runtime error in {context}: {message}")
+                }
+                _ => {}
+            }
+        }
+
+        assert!(full_text.contains("README.md contains # Demo."));
+        server.await.unwrap();
     }
 }

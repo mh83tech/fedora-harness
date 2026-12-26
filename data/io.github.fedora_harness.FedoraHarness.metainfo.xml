@@ -5,6 +5,11 @@
   <summary>Native GNOME desktop coding agent for Fedora Linux</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
+  <developer id="io.github.mh83tech">
+    <name>Fedora Harness Contributors</name>
+  </developer>
+  <url type="homepage">https://github.com/mh83tech/fedora-harness</url>
+  <url type="bugtracker">https://github.com/mh83tech/fedora-harness/issues</url>
   <description>
     <p>
       Fedora Harness is a native GTK4 and libadwaita coding agent built for
@@ -16,7 +21,8 @@
     </p>
     <ul>
       <li>3-pane adaptive GNOME layout with sidebar, streaming chat, and GtkSourceView 5 unified diff viewer</li>
-      <li>Collapsible Thinking view for reasoning models and Accept/Reject tool-approval cards</li>
+      <li>Per-file diff filtering, diff copy, single-file revert, and worktree commit controls</li>
+      <li>Collapsible Thinking view for reasoning models, copyable code-block cards, and Accept/Reject tool-approval cards</li>
       <li>Embedded VTE4 terminal drawer spawned asynchronously in the active worktree</li>
       <li>Per-workspace Host direct or rootless Podman execution toggle</li>
     </ul>
@@ -30,6 +36,11 @@
     <category>IDE</category>
   </categories>
   <releases>
+    <release version="0.3.0" date="2026-12-26">
+      <description>
+        <p>Phase 3: list_dir tool, per-file diff filtering and revert, copyable GTK4 code-block cards, About dialog, SRPM script, and Fedora 41 CI.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-26">
       <description>
         <p>Phase 2: DeepSeek reasoning view, stream cancellation, changed-file pills, worktree commit popover, endpoint connection test, keyboard shortcuts, and Fedora desktop integration assets.</p>

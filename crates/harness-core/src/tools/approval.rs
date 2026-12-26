@@ -135,6 +135,7 @@ mod tests {
     #[test]
     fn readonly_mode_allows_reads_and_denies_mutations() {
         let mut gate = ApprovalGate::new(ApprovalMode::ReadOnly);
+        assert_eq!(gate.evaluate(req("0", "list_dir")), GateDecision::Approved);
         assert_eq!(gate.evaluate(req("1", "read_file")), GateDecision::Approved);
         assert_eq!(
             gate.evaluate(req("2", "search_files")),
