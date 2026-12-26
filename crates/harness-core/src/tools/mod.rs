@@ -152,6 +152,7 @@ impl ToolExecutor {
         backend: &ExecutionBackend,
         tool_name: &str,
         args: &Value,
+        timeout_secs: u64,
     ) -> Result<String, String> {
         match tool_name {
             "list_dir" => {
@@ -222,7 +223,7 @@ impl ToolExecutor {
                     .ok_or_else(|| "missing 'command'".to_string())?;
                 let runner = runner_for_backend(backend);
                 let out = runner
-                    .run(worktree, command)
+                    .run(worktree, command, timeout_secs)
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(out.format_for_tool())

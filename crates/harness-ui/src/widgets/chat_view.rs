@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{self as gtk, Align, Orientation};
 use harness_core::{
-    AppConfig, ApprovalMode, ChatMessage, MessageRole, ToolCallOutcome, ToolCallRecord,
+    AppConfig, ApprovalMode, ChatMessage, MessageRole, TokenUsage, ToolCallOutcome, ToolCallRecord,
     ToolCallRequest, UiCommand, UiCommandSender,
 };
 
@@ -29,6 +29,8 @@ pub struct ChatView {
     send_btn: gtk::Button,
     stop_btn: gtk::Button,
     approval_dropdown: gtk::DropDown,
+    context_pill: gtk::Label,
+    usage_pill: gtk::Label,
     provider_pill: gtk::Label,
     assistant_msgs: Rc<RefCell<HashMap<String, AssistantMsgWidgets>>>,
     tool_cards: Rc<RefCell<HashMap<String, ToolCard>>>,
@@ -129,7 +131,7 @@ impl ChatView {
 
         let meta_row = gtk::Box::builder()
             .orientation(Orientation::Horizontal)
-            .spacing(10)
+            .spacing(8)
             .build();
 
         let mode_labels = gtk::StringList::new(&[
@@ -164,8 +166,26 @@ impl ChatView {
         );
         meta_row.append(&approval_dropdown);
 
+        let context_pill = gtk::Label::builder()
+            .label("")
+            .valign(Align::Center)
+            .visible(false)
+            .tooltip_text("Repository instructions injected into the system prompt")
+            .css_classes(["caption", "status-pill", "status-approved", "monospace"])
+            .build();
+        meta_row.append(&context_pill);
+
         let spacer = gtk::Box::builder().hexpand(true).build();
         meta_row.append(&spacer);
+
+        let usage_pill = gtk::Label::builder()
+            .label("")
+            .valign(Align::Center)
+            .visible(false)
+            .tooltip_text("Session token usage (prompt + completion)")
+            .css_classes(["caption", "status-pill", "status-host", "monospace"])
+            .build();
+        meta_row.append(&usage_pill);
 
         let provider_pill = gtk::Label::builder()
             .label("Fireworks AI · deepseek-v4p1-flash-1214-flex")
@@ -186,6 +206,8 @@ impl ChatView {
             send_btn,
             stop_btn,
             approval_dropdown,
+            context_pill,
+            usage_pill,
             provider_pill,
             assistant_msgs: Rc::new(RefCell::new(HashMap::new())),
             tool_cards: Rc::new(RefCell::new(HashMap::new())),
@@ -243,6 +265,32 @@ impl ChatView {
         *self.suppress_mode_signal.borrow_mut() = true;
         self.approval_dropdown.set_selected(mode.index());
         *self.suppress_mode_signal.borrow_mut() = false;
+    }
+
+    pub fn set_context_file(&self, file: Option<&str>) {
+        match file {
+            Some(name) if !name.is_empty() => {
+                self.context_pill.set_label(name);
+                self.context_pill.set_visible(true);
+            }
+            _ => {
+                self.context_pill.set_visible(false);
+            }
+        }
+    }
+
+    pub fn set_usage(&self, usage: &TokenUsage) {
+        if usage.total_tokens == 0 {
+            self.usage_pill.set_visible(false);
+        } else {
+            self.usage_pill
+                .set_label(&format!("{} tok", usage.total_tokens));
+            self.usage_pill.set_tooltip_text(Some(&format!(
+                "Prompt: {} · Completion: {} · Total: {}",
+                usage.prompt_tokens, usage.completion_tokens, usage.total_tokens
+            )));
+            self.usage_pill.set_visible(true);
+        }
     }
 
     pub fn set_busy(&self, busy: bool) {

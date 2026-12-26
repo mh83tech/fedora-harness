@@ -47,6 +47,14 @@ No Electron, Tauri, WebKitGTK, or HTML/CSS web wrappers.
 | `Ctrl+,` | Open Preferences |
 | `Esc` | Cancel active stream / pending approval waiter |
 
+## Installing to Your GNOME App Grid (Local User Prefix)
+
+```bash
+./scripts/install-local.sh
+```
+
+This builds the release binary and installs the executable, `.desktop` file, AppStream metadata, and SVG icon under `~/.local/`.
+
 ## Building an SRPM (Fedora / COPR)
 
 ```bash

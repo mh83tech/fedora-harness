@@ -5,8 +5,8 @@ use gtk4::gio;
 use gtk4::prelude::*;
 use gtk4::{self as gtk, Orientation};
 use harness_core::{
-    AppConfig, HarnessEvent, HarnessEventReceiver, RepoSummary, TaskSummary, UiCommand,
-    UiCommandSender,
+    AppConfig, ExecutionBackend, HarnessEvent, HarnessEventReceiver, RepoSummary, TaskSummary,
+    UiCommand, UiCommandSender,
 };
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -23,6 +23,10 @@ struct UiState {
     repos: Vec<RepoSummary>,
     tasks: Vec<TaskSummary>,
     active_task_id: Option<String>,
+    active_task_title: String,
+    active_branch: String,
+    active_backend: ExecutionBackend,
+    initial_restored: bool,
 }
 
 pub struct HarnessWindow;
@@ -40,6 +44,10 @@ impl HarnessWindow {
             repos: Vec::new(),
             tasks: Vec::new(),
             active_task_id: None,
+            active_task_title: String::new(),
+            active_branch: String::new(),
+            active_backend: ExecutionBackend::Host,
+            initial_restored: false,
         }));
         let conn_status_target: ConnStatusTarget = Rc::new(RefCell::new(None));
 
@@ -163,9 +171,11 @@ impl HarnessWindow {
             let tx_ref = cmd_tx.clone();
             let tx_com = cmd_tx.clone();
             let tx_rev = cmd_tx.clone();
+            let tx_exp = cmd_tx.clone();
             let st_ref = Rc::clone(&state);
             let st_com = Rc::clone(&state);
             let st_rev = Rc::clone(&state);
+            let st_exp = Rc::clone(&state);
             DiffPane::new(
                 &window,
                 move || {
@@ -184,6 +194,11 @@ impl HarnessWindow {
                 move |path| {
                     if let Some(tid) = st_rev.borrow().active_task_id.clone() {
                         let _ = tx_rev.try_send(UiCommand::RevertFile { task_id: tid, path });
+                    }
+                },
+                move || {
+                    if let Some(tid) = st_exp.borrow().active_task_id.clone() {
+                        let _ = tx_exp.try_send(UiCommand::ExportPatch { task_id: tid });
                     }
                 },
             )
@@ -225,6 +240,24 @@ impl HarnessWindow {
         toast_overlay.set_child(Some(&split_view));
         window.set_content(Some(&toast_overlay));
 
+        // Persist window geometry, diff pane visibility, and last active task on close.
+        {
+            let st = Rc::clone(&state);
+            let dt = diff_toggle.clone();
+            let tx = cmd_tx.clone();
+            window.connect_close_request(move |win| {
+                let (w, h) = win.default_size();
+                let last_task_id = st.borrow().active_task_id.clone();
+                let _ = tx.try_send(UiCommand::SaveUiLayout {
+                    width: w,
+                    height: h,
+                    show_diff_pane: dt.is_active(),
+                    last_task_id,
+                });
+                gtk::glib::Propagation::Proceed
+            });
+        }
+
         let open_prefs = {
             let win = window.clone();
             let st = Rc::clone(&state);
@@ -260,12 +293,15 @@ impl HarnessWindow {
 
         // Pump HarnessEvent stream from background Tokio runtime onto the GTK main thread.
         {
+            let win = window.clone();
+            let tx = cmd_tx.clone();
             let st = Rc::clone(&state);
             let sb = sidebar.clone();
             let cv = chat_view.clone();
             let dp = diff_pane.clone();
             let td = terminal_drawer.clone();
             let wt = window_title.clone();
+            let dt = diff_toggle.clone();
             let toasts = toast_overlay.clone();
             let conn_target = Rc::clone(&conn_status_target);
 
@@ -273,12 +309,15 @@ impl HarnessWindow {
                 while let Ok(event) = ev_rx.recv().await {
                     handle_event(
                         event,
+                        &win,
+                        &tx,
                         &st,
                         &sb,
                         &cv,
                         &dp,
                         &td,
                         &wt,
+                        &dt,
                         &toasts,
                         &conn_target,
                     );
@@ -425,12 +464,15 @@ fn register_actions(
 #[allow(clippy::too_many_arguments)]
 fn handle_event(
     event: HarnessEvent,
+    window: &adw::ApplicationWindow,
+    cmd_tx: &UiCommandSender,
     state: &Rc<RefCell<UiState>>,
     sidebar: &Sidebar,
     chat_view: &ChatView,
     diff_pane: &DiffPane,
     terminal_drawer: &TerminalDrawer,
     window_title: &adw::WindowTitle,
+    diff_toggle: &gtk::ToggleButton,
     toasts: &adw::ToastOverlay,
     conn_status_target: &ConnStatusTarget,
 ) {
@@ -441,14 +483,52 @@ fn handle_event(
             repos,
             tasks,
         } => {
-            {
+            let restore_task = {
                 let mut s = state.borrow_mut();
+                let should_restore = !s.initial_restored;
+                s.initial_restored = true;
                 s.config = config.clone();
                 s.repos = repos.clone();
                 s.tasks = tasks.clone();
+                if should_restore {
+                    window.set_default_size(
+                        config.window_width.max(720),
+                        config.window_height.max(480),
+                    );
+                    diff_toggle.set_active(config.show_diff_pane);
+                    config
+                        .last_task_id
+                        .clone()
+                        .filter(|tid| tasks.iter().any(|t| t.id == *tid))
+                } else {
+                    None
+                }
+            };
+
+            // If active task belonged to a removed repo/task, reset to welcome view.
+            let active_still_exists = state
+                .borrow()
+                .active_task_id
+                .as_ref()
+                .map(|tid| tasks.iter().any(|t| t.id == *tid))
+                .unwrap_or(true);
+            if !active_still_exists {
+                state.borrow_mut().active_task_id = None;
+                sidebar.set_active_task(None);
+                window_title.set_title("Fedora Harness");
+                window_title.set_subtitle("No task selected");
+                chat_view.show_welcome();
+                chat_view.set_context_file(None);
+                chat_view.set_usage(&Default::default());
+                diff_pane.set_diff(&Default::default());
             }
+
             chat_view.update_config_badge(&config, approval_mode);
             sidebar.populate(&repos, &tasks);
+
+            if let Some(tid) = restore_task {
+                let _ = cmd_tx.try_send(UiCommand::SelectTask { task_id: tid });
+            }
         }
         HarnessEvent::WorktreeReady { task } => {
             toasts.add_toast(adw::Toast::new(&format!(
@@ -479,17 +559,29 @@ fn handle_event(
             messages,
             tool_calls,
             diff,
+            repo_instructions_file,
+            session_usage,
         } => {
             let (repos, tasks) = {
                 let mut s = state.borrow_mut();
                 s.active_task_id = Some(task.id.clone());
+                s.active_task_title = task.title.clone();
+                s.active_branch = task.branch_name.clone();
+                s.active_backend = backend.clone();
                 (s.repos.clone(), s.tasks.clone())
             };
             sidebar.set_active_task(Some(&task.id));
             sidebar.populate(&repos, &tasks);
             window_title.set_title(&task.title);
-            window_title.set_subtitle(&format!("{} · {}", task.branch_name, backend.short_label()));
+            update_window_subtitle(
+                window_title,
+                &task.branch_name,
+                &backend,
+                diff.branch_status.ahead_commits,
+            );
             chat_view.load_thread(&messages, &tool_calls);
+            chat_view.set_context_file(repo_instructions_file.as_deref());
+            chat_view.set_usage(&session_usage);
             diff_pane.set_diff(&diff);
             terminal_drawer.set_working_directory(&task.worktree_path);
             chat_view.focus_composer();
@@ -512,6 +604,49 @@ fn handle_event(
                 chat_view.append_text_delta(&message_id, &delta);
             }
         }
+        HarnessEvent::UsageUpdated { task_id, usage } => {
+            if state.borrow().active_task_id.as_deref() == Some(task_id.as_str()) {
+                chat_view.set_usage(&usage);
+            }
+        }
+        HarnessEvent::PatchExported {
+            suggested_filename,
+            patch_text,
+            ..
+        } => {
+            let dialog = gtk::FileDialog::builder()
+                .title("Export Unified Patch")
+                .initial_name(&suggested_filename)
+                .modal(true)
+                .build();
+            let toasts_c = toasts.clone();
+            dialog.save(Some(window), None::<&gio::Cancellable>, move |res| {
+                if let Ok(file) = res {
+                    let bytes = patch_text.as_bytes().to_vec();
+                    let toast_inner = toasts_c.clone();
+                    let display_name = file
+                        .basename()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| suggested_filename.clone());
+                    gtk::glib::MainContext::default().spawn_local(async move {
+                        match file
+                            .replace_contents_future(
+                                bytes,
+                                None,
+                                false,
+                                gio::FileCreateFlags::REPLACE_DESTINATION,
+                            )
+                            .await
+                        {
+                            Ok(_) => toast_inner
+                                .add_toast(adw::Toast::new(&format!("Exported {display_name}"))),
+                            Err((_, e)) => toast_inner
+                                .add_toast(adw::Toast::new(&format!("Export failed: {e}"))),
+                        }
+                    });
+                }
+            });
+        }
         HarnessEvent::ToolCallRequested { request } => {
             if state.borrow().active_task_id.as_deref() == Some(request.task_id.as_str()) {
                 chat_view.append_tool_request(&request);
@@ -523,7 +658,21 @@ fn handle_event(
             }
         }
         HarnessEvent::DiffUpdated { task_id, diff } => {
-            if state.borrow().active_task_id.as_deref() == Some(task_id.as_str()) {
+            let (is_active, branch, backend) = {
+                let s = state.borrow();
+                (
+                    s.active_task_id.as_deref() == Some(task_id.as_str()),
+                    s.active_branch.clone(),
+                    s.active_backend.clone(),
+                )
+            };
+            if is_active {
+                update_window_subtitle(
+                    window_title,
+                    &branch,
+                    &backend,
+                    diff.branch_status.ahead_commits,
+                );
                 diff_pane.set_diff(&diff);
             }
         }
@@ -555,6 +704,22 @@ fn handle_event(
             chat_view.append_error_notice(&context, &message);
             chat_view.set_busy(false);
         }
+    }
+}
+
+fn update_window_subtitle(
+    title: &adw::WindowTitle,
+    branch: &str,
+    backend: &ExecutionBackend,
+    ahead_commits: usize,
+) {
+    if ahead_commits > 0 {
+        title.set_subtitle(&format!(
+            "{branch} · {} · +{ahead_commits}",
+            backend.short_label()
+        ));
+    } else {
+        title.set_subtitle(&format!("{branch} · {}", backend.short_label()));
     }
 }
 

@@ -164,6 +164,22 @@ fn default_max_tool_rounds() -> usize {
     8
 }
 
+fn default_command_timeout_secs() -> u64 {
+    120
+}
+
+fn default_window_width() -> i32 {
+    1360
+}
+
+fn default_window_height() -> i32 {
+    860
+}
+
+fn default_show_diff_pane() -> bool {
+    true
+}
+
 /// Application configuration persisted under XDG config dir.
 ///
 /// SECURITY: Never add API keys, bearer tokens, or credentials to this struct.
@@ -177,6 +193,16 @@ pub struct AppConfig {
     pub default_podman_image: String,
     #[serde(default = "default_max_tool_rounds")]
     pub max_tool_rounds: usize,
+    #[serde(default = "default_command_timeout_secs")]
+    pub command_timeout_secs: u64,
+    #[serde(default = "default_window_width")]
+    pub window_width: i32,
+    #[serde(default = "default_window_height")]
+    pub window_height: i32,
+    #[serde(default = "default_show_diff_pane")]
+    pub show_diff_pane: bool,
+    #[serde(default)]
+    pub last_task_id: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -189,6 +215,11 @@ impl Default for AppConfig {
             default_approval_mode: ApprovalMode::RequireApproval,
             default_podman_image: DEFAULT_PODMAN_IMAGE.to_string(),
             max_tool_rounds: default_max_tool_rounds(),
+            command_timeout_secs: default_command_timeout_secs(),
+            window_width: default_window_width(),
+            window_height: default_window_height(),
+            show_diff_pane: default_show_diff_pane(),
+            last_task_id: None,
         }
     }
 }

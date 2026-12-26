@@ -5,7 +5,7 @@ use std::process::Command;
 use thiserror::Error;
 
 use crate::config::AppConfig;
-use crate::events::{ChangedFile, DiffSummary};
+use crate::events::{BranchStatus, ChangedFile, DiffSummary};
 
 #[derive(Debug, Error)]
 pub enum WorktreeError {
@@ -163,7 +163,74 @@ impl GitWorktreeManager {
             files,
             total_additions,
             total_deletions,
+            branch_status: BranchStatus::default(),
         })
+    }
+
+    /// Computes diff summary enriched with branch commit status relative to the main checkout HEAD.
+    pub fn diff_summary_for_repo(
+        &self,
+        repo_path: &Path,
+        worktree_path: &Path,
+    ) -> Result<DiffSummary, WorktreeError> {
+        let mut summary = self.diff_summary(worktree_path)?;
+        summary.branch_status = self.branch_status(repo_path, worktree_path);
+        Ok(summary)
+    }
+
+    /// Counts commits on the isolated task branch ahead of the main checkout HEAD.
+    pub fn branch_status(&self, repo_path: &Path, worktree_path: &Path) -> BranchStatus {
+        let head_short_sha = run_git(worktree_path, &["rev-parse", "--short", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let ahead_commits = run_git(repo_path, &["rev-parse", "HEAD"])
+            .ok()
+            .and_then(|base| {
+                let range = format!("{}..HEAD", base.trim());
+                run_git(worktree_path, &["rev-list", "--count", &range]).ok()
+            })
+            .and_then(|cnt| cnt.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+
+        BranchStatus {
+            ahead_commits,
+            head_short_sha,
+        }
+    }
+
+    /// Exports a unified diff covering all commits ahead of the main checkout merge-base
+    /// plus any uncommitted tracked and untracked changes in the worktree.
+    pub fn export_branch_patch(
+        &self,
+        repo_path: &Path,
+        worktree_path: &Path,
+    ) -> Result<String, WorktreeError> {
+        let base_ref = run_git(repo_path, &["rev-parse", "HEAD"])
+            .ok()
+            .and_then(|main_sha| {
+                run_git(worktree_path, &["merge-base", main_sha.trim(), "HEAD"]).ok()
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "HEAD".to_string());
+
+        let mut combined = run_git(worktree_path, &["diff", &base_ref])?;
+        let untracked_out =
+            run_git(worktree_path, &["ls-files", "--others", "--exclude-standard"])?;
+        for rel in untracked_out.lines().filter(|l| !l.trim().is_empty()) {
+            let full = worktree_path.join(rel);
+            if full.is_file() {
+                if let Ok(content) = fs::read_to_string(&full) {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&format_new_file_diff(rel, &content));
+                }
+            }
+        }
+        Ok(combined)
     }
 
     /// Stages and commits all changes inside the isolated task worktree, returning the short SHA.
@@ -299,6 +366,7 @@ pub fn diff_summary_from_preview(unified_diff: &str) -> DiffSummary {
         files,
         total_additions,
         total_deletions,
+        branch_status: BranchStatus::default(),
     }
 }
 
@@ -499,5 +567,33 @@ mod tests {
 
         mgr.revert_file(&wt.worktree_path, "TEMP.txt").unwrap();
         assert!(!wt.worktree_path.join("TEMP.txt").exists());
+    }
+
+    #[test]
+    fn branch_status_and_export_branch_patch_include_committed_and_dirty() {
+        let repo_tmp = tempfile::tempdir().unwrap();
+        let wt_tmp = tempfile::tempdir().unwrap();
+        init_sample_repo(repo_tmp.path());
+
+        let mgr = GitWorktreeManager::new(wt_tmp.path().to_path_buf());
+        let root = GitWorktreeManager::ensure_git_repo(repo_tmp.path()).unwrap();
+        let wt = mgr.add_worktree(&root, "repo-exp", "export-test", None).unwrap();
+
+        assert_eq!(mgr.branch_status(&root, &wt.worktree_path).ahead_commits, 0);
+
+        fs::write(wt.worktree_path.join("COMMITTED.md"), "committed line\n").unwrap();
+        mgr.commit_all(&wt.worktree_path, "feat: add committed doc")
+            .unwrap();
+
+        let status = mgr.branch_status(&root, &wt.worktree_path);
+        assert_eq!(status.ahead_commits, 1);
+        assert!(status.head_short_sha.is_some());
+
+        fs::write(wt.worktree_path.join("DIRTY.md"), "dirty line\n").unwrap();
+        let patch = mgr.export_branch_patch(&root, &wt.worktree_path).unwrap();
+        assert!(patch.contains("COMMITTED.md"));
+        assert!(patch.contains("+committed line"));
+        assert!(patch.contains("DIRTY.md"));
+        assert!(patch.contains("+dirty line"));
     }
 }

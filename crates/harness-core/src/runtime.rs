@@ -9,11 +9,12 @@ use tokio::task::AbortHandle;
 
 use crate::config::{AppConfig, ExecutionBackend};
 use crate::events::{
-    ChatMessage, DiffSummary, HarnessEvent, MessageRole, RepoSummary, TaskSummary, ToolCallOutcome,
-    ToolCallRecord, ToolCallRequest, UiCommand,
+    ChatMessage, DiffSummary, HarnessEvent, MessageRole, RepoSummary, TaskSummary, TokenUsage,
+    ToolCallOutcome, ToolCallRecord, ToolCallRequest, UiCommand,
 };
 use crate::llm::{
-    provider_from_config, system_prompt, test_connection, LlmMessage, LlmRequest, LlmStreamEvent,
+    load_repo_instructions, provider_from_config, system_prompt_with_instructions, test_connection,
+    LlmMessage, LlmRequest, LlmStreamEvent,
 };
 use crate::storage::Storage;
 use crate::tools::approval::{ApprovalGate, GateDecision};
@@ -35,6 +36,7 @@ struct SharedState {
     gate: ApprovalGate,
     pending_waiters: HashMap<String, PendingWaiter>,
     active_tasks: HashMap<String, AbortHandle>,
+    session_usage: HashMap<String, TokenUsage>,
     persist_config: bool,
 }
 
@@ -72,6 +74,7 @@ impl HarnessRuntime {
             gate: ApprovalGate::new(initial_mode),
             pending_waiters: HashMap::new(),
             active_tasks: HashMap::new(),
+            session_usage: HashMap::new(),
             persist_config,
         }));
 
@@ -103,6 +106,9 @@ async fn run_loop(
             UiCommand::OpenRepo { path } => {
                 handle_open_repo(&state, path, &ev_tx).await;
             }
+            UiCommand::RemoveRepo { repo_id } => {
+                handle_remove_repo(&state, &repo_id, &ev_tx).await;
+            }
             UiCommand::CreateTask {
                 repo_id,
                 title,
@@ -119,6 +125,9 @@ async fn run_loop(
             }
             UiCommand::CommitWorktree { task_id, message } => {
                 handle_commit_worktree(&state, &task_id, &message, &ev_tx).await;
+            }
+            UiCommand::ExportPatch { task_id } => {
+                handle_export_patch(&state, &task_id, &ev_tx).await;
             }
             UiCommand::RevertFile { task_id, path } => {
                 handle_revert_file(&state, &task_id, &path, &ev_tx).await;
@@ -148,6 +157,26 @@ async fn run_loop(
                     send_error(&ev_tx, "config", msg).await;
                 }
                 emit_snapshot(&state, &ev_tx).await;
+            }
+            UiCommand::SaveUiLayout {
+                width,
+                height,
+                show_diff_pane,
+                last_task_id,
+            } => {
+                if let Ok(mut s) = state.lock() {
+                    if width > 400 {
+                        s.config.window_width = width;
+                    }
+                    if height > 300 {
+                        s.config.window_height = height;
+                    }
+                    s.config.show_diff_pane = show_diff_pane;
+                    s.config.last_task_id = last_task_id;
+                    if s.persist_config {
+                        let _ = s.config.save_default();
+                    }
+                }
             }
             UiCommand::SetRepoBackend { repo_id, backend } => {
                 let err = state
@@ -472,6 +501,82 @@ async fn handle_revert_file(
     }
 }
 
+async fn handle_remove_repo(
+    state: &Arc<Mutex<SharedState>>,
+    repo_id: &str,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let task_ids: Vec<String> = state
+        .lock()
+        .ok()
+        .and_then(|s| s.storage.list_tasks().ok())
+        .map(|tasks| {
+            tasks
+                .into_iter()
+                .filter(|t| t.repo_id == repo_id)
+                .map(|t| t.id)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for tid in task_ids {
+        handle_cancel_task(state, &tid, ev_tx, false).await;
+    }
+
+    let err = state
+        .lock()
+        .ok()
+        .and_then(|mut s| {
+            s.session_usage.clear();
+            s.storage.delete_repo(repo_id).err()
+        })
+        .map(|e| e.to_string());
+    if let Some(msg) = err {
+        send_error(ev_tx, "remove_repo", msg).await;
+    }
+    emit_snapshot(state, ev_tx).await;
+}
+
+async fn handle_export_patch(
+    state: &Arc<Mutex<SharedState>>,
+    task_id: &str,
+    ev_tx: &Sender<HarnessEvent>,
+) {
+    let target = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let task = s.storage.get_task(task_id).ok().flatten();
+        let repo = task
+            .as_ref()
+            .and_then(|t| s.storage.get_repo(&t.repo_id).ok().flatten());
+        (task, repo, s.worktrees.clone())
+    };
+
+    let (Some(task), Some(repo), mgr) = target else {
+        send_error(ev_tx, "export_patch", "Task or repository not found").await;
+        return;
+    };
+
+    match mgr.export_branch_patch(&repo.root_path, &task.worktree_path) {
+        Ok(patch_text) if patch_text.trim().is_empty() => {
+            send_error(ev_tx, "export_patch", "No changes or commits to export").await;
+        }
+        Ok(patch_text) => {
+            let slug = crate::worktree::sanitize_slug(&task.branch_name);
+            let _ = ev_tx
+                .send(HarnessEvent::PatchExported {
+                    task_id: task_id.to_string(),
+                    suggested_filename: format!("{slug}.patch"),
+                    patch_text,
+                })
+                .await;
+        }
+        Err(e) => send_error(ev_tx, "export_patch", e.to_string()).await,
+    }
+}
+
 async fn handle_select_task(
     state: &Arc<Mutex<SharedState>>,
     task_id: &str,
@@ -485,28 +590,35 @@ async fn handle_select_task(
         let Some(task) = s.storage.get_task(task_id).ok().flatten() else {
             return;
         };
-        let backend = s
-            .storage
-            .get_repo(&task.repo_id)
-            .ok()
-            .flatten()
-            .map(|r| r.backend)
-            .unwrap_or_default();
+        let repo = s.storage.get_repo(&task.repo_id).ok().flatten();
+        let backend = repo.as_ref().map(|r| r.backend.clone()).unwrap_or_default();
         let messages = s.storage.list_messages(task_id).unwrap_or_default();
         let tool_calls = s.storage.list_tool_calls(task_id).unwrap_or_default();
         let diff = if task.worktree_path.exists() {
-            s.worktrees
-                .diff_summary(&task.worktree_path)
-                .unwrap_or_default()
+            match &repo {
+                Some(r) => s
+                    .worktrees
+                    .diff_summary_for_repo(&r.root_path, &task.worktree_path)
+                    .unwrap_or_default(),
+                None => s
+                    .worktrees
+                    .diff_summary(&task.worktree_path)
+                    .unwrap_or_default(),
+            }
         } else {
             DiffSummary::default()
         };
+        let repo_instructions_file =
+            load_repo_instructions(&task.worktree_path).map(|(name, _)| name);
+        let session_usage = s.session_usage.get(task_id).cloned().unwrap_or_default();
         Some(HarnessEvent::ThreadLoaded {
             task,
             backend,
             messages,
             tool_calls,
             diff,
+            repo_instructions_file,
+            session_usage,
         })
     };
 
@@ -538,7 +650,8 @@ async fn handle_remove_task(
                 send_error(ev_tx, "remove_worktree", e.to_string()).await;
             }
         }
-        if let Ok(s) = state.lock() {
+        if let Ok(mut s) = state.lock() {
+            s.session_usage.remove(&task.id);
             let _ = s.storage.delete_task(&task.id);
         }
     }
@@ -585,9 +698,16 @@ async fn emit_diff(state: &Arc<Mutex<SharedState>>, task_id: &str, ev_tx: &Sende
         if !task.worktree_path.exists() {
             return;
         }
-        s.worktrees
-            .diff_summary(&task.worktree_path)
-            .unwrap_or_default()
+        match s.storage.get_repo(&task.repo_id).ok().flatten() {
+            Some(r) => s
+                .worktrees
+                .diff_summary_for_repo(&r.root_path, &task.worktree_path)
+                .unwrap_or_default(),
+            None => s
+                .worktrees
+                .diff_summary(&task.worktree_path)
+                .unwrap_or_default(),
+        }
     };
 
     let _ = ev_tx
@@ -646,10 +766,8 @@ async fn run_agent_turn(
         }
     };
 
-    let mut llm_messages = vec![LlmMessage::simple(
-        "system",
-        system_prompt(&task.worktree_path),
-    )];
+    let (sys_prompt, _) = system_prompt_with_instructions(&task.worktree_path);
+    let mut llm_messages = vec![LlmMessage::simple("system", sys_prompt)];
     for msg in history {
         let role = match msg.role {
             MessageRole::User => "user",
@@ -716,6 +834,19 @@ async fn run_agent_turn(
                         }
                         Some(LlmStreamEvent::ToolCall(tc)) => {
                             requested_tools.push(tc);
+                        }
+                        Some(LlmStreamEvent::Usage(delta_usage)) => {
+                            let updated = state.lock().ok().map(|mut s| {
+                                let entry = s.session_usage.entry(task_id.clone()).or_default();
+                                entry.add(&delta_usage);
+                                entry.clone()
+                            });
+                            if let Some(usage) = updated {
+                                let _ = ev_tx.send(HarnessEvent::UsageUpdated {
+                                    task_id: task_id.clone(),
+                                    usage,
+                                }).await;
+                            }
                         }
                         Some(LlmStreamEvent::Done) | None => {
                             if stream_done {
@@ -911,6 +1042,7 @@ async fn run_agent_turn(
                 &backend,
                 &tc.function.name,
                 &parsed_args,
+                config.command_timeout_secs,
             )
             .await;
 
@@ -1401,5 +1533,115 @@ mod tests {
 
         assert!(full_text.contains("README.md contains # Demo."));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_phase4_agents_md_usage_and_export_patch() {
+        let repo_tmp = tempfile::tempdir().unwrap();
+        let wt_tmp = tempfile::tempdir().unwrap();
+        init_repo(repo_tmp.path());
+        fs::write(repo_tmp.path().join("AGENTS.md"), "# Repo Rules\nUse cargo test.\n").unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(repo_tmp.path())
+            .args(["add", "AGENTS.md"])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(repo_tmp.path())
+            .args(["commit", "-m", "add AGENTS.md"])
+            .output()
+            .unwrap();
+
+        let cfg = AppConfig {
+            provider_preset: ProviderPreset::Mock,
+            default_approval_mode: ApprovalMode::AutoApprove,
+            ..AppConfig::default()
+        };
+        let (cmd_tx, ev_rx) = HarnessRuntime::spawn_with(
+            cfg,
+            Storage::open_in_memory().unwrap(),
+            GitWorktreeManager::new(wt_tmp.path().to_path_buf()),
+            false,
+        );
+
+        cmd_tx
+            .send(UiCommand::OpenRepo {
+                path: repo_tmp.path().to_path_buf(),
+            })
+            .await
+            .unwrap();
+
+        let task_id = loop {
+            if let HarnessEvent::ThreadLoaded {
+                task,
+                repo_instructions_file,
+                ..
+            } = tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                assert_eq!(repo_instructions_file.as_deref(), Some("AGENTS.md"));
+                break task.id;
+            }
+        };
+
+        cmd_tx
+            .send(UiCommand::SendPrompt {
+                task_id: task_id.clone(),
+                content: "Check instructions".into(),
+                api_key: None,
+            })
+            .await
+            .unwrap();
+
+        let mut saw_usage = false;
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                HarnessEvent::UsageUpdated { usage, .. } => {
+                    if usage.total_tokens >= 244 {
+                        saw_usage = true;
+                    }
+                }
+                HarnessEvent::TaskCompleted { .. } => break,
+                HarnessEvent::Error { context, message } => {
+                    panic!("unexpected error in {context}: {message}")
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_usage);
+
+        cmd_tx
+            .send(UiCommand::ExportPatch {
+                task_id: task_id.clone(),
+            })
+            .await
+            .unwrap();
+        let (filename, patch_text) = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                HarnessEvent::PatchExported {
+                    suggested_filename,
+                    patch_text,
+                    ..
+                } => break (suggested_filename, patch_text),
+                HarnessEvent::Error { context, message } => {
+                    panic!("export error in {context}: {message}")
+                }
+                _ => {}
+            }
+        };
+        assert!(filename.ends_with(".patch"));
+        assert!(patch_text.contains("HARNESS_NOTES.md"));
     }
 }

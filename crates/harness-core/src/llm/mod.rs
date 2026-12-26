@@ -1,6 +1,7 @@
 pub mod mock;
 pub mod openai_compat;
 
+use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
@@ -11,8 +12,11 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::config::{AppConfig, ProviderPreset};
+use crate::events::TokenUsage;
 use crate::llm::mock::MockProvider;
 use crate::llm::openai_compat::OpenAiCompatProvider;
+
+const MAX_REPO_INSTRUCTIONS_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Error)]
 pub enum LlmError {
@@ -74,6 +78,7 @@ pub enum LlmStreamEvent {
     ReasoningDelta(String),
     TextDelta(String),
     ToolCall(LlmToolCall),
+    Usage(TokenUsage),
     Done,
 }
 
@@ -179,12 +184,69 @@ pub async fn test_connection(config: &AppConfig, api_key: Option<String>) -> Con
     }
 }
 
-pub fn system_prompt(worktree_path: &Path) -> String {
-    format!(
+/// Reads repo-level agent instructions from `AGENTS.md` (preferred) or `CLAUDE.md`.
+/// Content is capped at 16 KiB to avoid overflowing context windows.
+pub fn load_repo_instructions(worktree_path: &Path) -> Option<(String, String)> {
+    for candidate in ["AGENTS.md", "CLAUDE.md"] {
+        let path = worktree_path.join(candidate);
+        if path.is_file() {
+            if let Ok(bytes) = fs::read(&path) {
+                if bytes.is_empty() {
+                    continue;
+                }
+                let truncated = bytes.len() > MAX_REPO_INSTRUCTIONS_BYTES;
+                let slice = if truncated {
+                    &bytes[..MAX_REPO_INSTRUCTIONS_BYTES]
+                } else {
+                    &bytes[..]
+                };
+                let mut text = String::from_utf8_lossy(slice).to_string();
+                if truncated {
+                    text.push_str("\n...[truncated at 16 KiB]");
+                }
+                return Some((candidate.to_string(), text));
+            }
+        }
+    }
+    None
+}
+
+pub fn system_prompt_with_instructions(worktree_path: &Path) -> (String, Option<String>) {
+    let mut base = format!(
         "You are Fedora Harness, a native GNOME desktop coding agent running on Fedora Linux. \
          You operate inside an isolated Git worktree at '{}'. \
-         Use the provided tools (read_file, search_files, apply_patch, run_command) to inspect \
+         Use the provided tools (list_dir, read_file, search_files, apply_patch, run_command) to inspect \
          the repository, propose minimal verified edits, and keep explanations concise.",
         worktree_path.display()
-    )
+    );
+    if let Some((filename, content)) = load_repo_instructions(worktree_path) {
+        base.push_str(&format!(
+            "\n\n## Repository Instructions ({filename})\n{content}"
+        ));
+        (base, Some(filename))
+    } else {
+        (base, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_repo_instructions_prefers_agents_md_and_truncates() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(load_repo_instructions(tmp.path()).is_none());
+
+        fs::write(tmp.path().join("CLAUDE.md"), "claude rules").unwrap();
+        let (name, body) = load_repo_instructions(tmp.path()).unwrap();
+        assert_eq!(name, "CLAUDE.md");
+        assert_eq!(body, "claude rules");
+
+        let oversized = "x".repeat(MAX_REPO_INSTRUCTIONS_BYTES + 256);
+        fs::write(tmp.path().join("AGENTS.md"), oversized).unwrap();
+        let (name, body) = load_repo_instructions(tmp.path()).unwrap();
+        assert_eq!(name, "AGENTS.md");
+        assert!(body.ends_with("...[truncated at 16 KiB]"));
+    }
 }

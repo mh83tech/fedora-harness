@@ -6,11 +6,15 @@ on:
   pull_request:
 
 jobs:
-  fedora-41:
-    name: Build, Lint, Test & Smoke Check (Fedora 41)
+  fedora:
+    name: Fedora ${{ matrix.fedora }} (Build, Lint, Test & Smoke Check)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ["41", "42"]
     container:
-      image: registry.fedoraproject.org/fedora:41
+      image: registry.fedoraproject.org/fedora:${{ matrix.fedora }}
 
     steps:
       - name: Checkout repository
@@ -33,6 +37,18 @@ jobs:
           printf '%s\n' "$HOME/.cargo/bin" /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/rustc" --version
           "$HOME/.cargo/bin/cargo" --version
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: fedora-${{ matrix.fedora }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            fedora-${{ matrix.fedora }}-cargo-
 
       - name: Verify pkg-config GTK4/GNOME versions
         run: |

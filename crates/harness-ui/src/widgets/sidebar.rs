@@ -14,6 +14,9 @@ pub struct Sidebar {
     window: adw::ApplicationWindow,
     list_box: gtk::ListBox,
     active_task_id: Rc<RefCell<Option<String>>>,
+    filter_query: Rc<RefCell<String>>,
+    repos_cache: Rc<RefCell<Vec<RepoSummary>>>,
+    tasks_cache: Rc<RefCell<Vec<TaskSummary>>>,
     cmd_tx: UiCommandSender,
 }
 
@@ -38,6 +41,20 @@ impl Sidebar {
         header.pack_start(&open_btn);
         toolbar.add_top_bar(&header);
 
+        let body = gtk::Box::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(4)
+            .build();
+
+        let search_entry = gtk::SearchEntry::builder()
+            .placeholder_text("Filter repos, tasks, branches…")
+            .margin_start(8)
+            .margin_end(8)
+            .margin_top(6)
+            .margin_bottom(4)
+            .build();
+        body.append(&search_entry);
+
         let list_box = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .css_classes(["navigation-sidebar"])
@@ -48,20 +65,35 @@ impl Sidebar {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&list_box)
             .build();
-        toolbar.set_content(Some(&scroller));
+        body.append(&scroller);
+
+        toolbar.set_content(Some(&body));
 
         let page = adw::NavigationPage::builder()
             .title("Workspaces")
             .child(&toolbar)
             .build();
 
-        Self {
+        let sidebar = Self {
             page,
             window: window.clone(),
             list_box,
             active_task_id: Rc::new(RefCell::new(None)),
+            filter_query: Rc::new(RefCell::new(String::new())),
+            repos_cache: Rc::new(RefCell::new(Vec::new())),
+            tasks_cache: Rc::new(RefCell::new(Vec::new())),
             cmd_tx,
+        };
+
+        {
+            let sb = sidebar.clone();
+            search_entry.connect_search_changed(move |e| {
+                *sb.filter_query.borrow_mut() = e.text().to_string().to_ascii_lowercase();
+                sb.render();
+            });
         }
+
+        sidebar
     }
 
     pub fn set_active_task(&self, task_id: Option<&str>) {
@@ -69,9 +101,19 @@ impl Sidebar {
     }
 
     pub fn populate(&self, repos: &[RepoSummary], tasks: &[TaskSummary]) {
+        *self.repos_cache.borrow_mut() = repos.to_vec();
+        *self.tasks_cache.borrow_mut() = tasks.to_vec();
+        self.render();
+    }
+
+    fn render(&self) {
         while let Some(child) = self.list_box.first_child() {
             self.list_box.remove(&child);
         }
+
+        let repos = self.repos_cache.borrow().clone();
+        let tasks = self.tasks_cache.borrow().clone();
+        let query = self.filter_query.borrow().clone();
 
         if repos.is_empty() {
             let empty = gtk::Label::builder()
@@ -89,14 +131,31 @@ impl Sidebar {
         }
 
         let active_id = self.active_task_id.borrow().clone();
+        let mut shown_any = false;
 
-        for repo in repos {
+        for repo in &repos {
+            let repo_matches = query.is_empty() || repo.name.to_ascii_lowercase().contains(&query);
+            let repo_tasks: Vec<&TaskSummary> = tasks
+                .iter()
+                .filter(|t| t.repo_id == repo.id)
+                .filter(|t| {
+                    repo_matches
+                        || t.title.to_ascii_lowercase().contains(&query)
+                        || t.branch_name.to_ascii_lowercase().contains(&query)
+                })
+                .collect();
+
+            if !repo_matches && repo_tasks.is_empty() {
+                continue;
+            }
+            shown_any = true;
+
             let repo_header = gtk::Box::builder()
                 .orientation(Orientation::Horizontal)
-                .spacing(6)
+                .spacing(4)
                 .margin_start(12)
-                .margin_end(8)
-                .margin_top(12)
+                .margin_end(6)
+                .margin_top(10)
                 .margin_bottom(4)
                 .build();
 
@@ -142,10 +201,24 @@ impl Sidebar {
                 });
             }
             repo_header.append(&new_task_btn);
+
+            let remove_repo_btn = gtk::Button::builder()
+                .icon_name("window-close-symbolic")
+                .tooltip_text("Remove repository from sidebar (keeps files on disk)")
+                .css_classes(["flat", "circular"])
+                .build();
+            {
+                let win = self.window.clone();
+                let tx = self.cmd_tx.clone();
+                let repo_id = repo.id.clone();
+                let repo_name = repo.name.clone();
+                remove_repo_btn.connect_clicked(move |_| {
+                    prompt_remove_repo(&win, repo_id.clone(), &repo_name, tx.clone());
+                });
+            }
+            repo_header.append(&remove_repo_btn);
             self.list_box.append(&repo_header);
 
-            let repo_tasks: Vec<&TaskSummary> =
-                tasks.iter().filter(|t| t.repo_id == repo.id).collect();
             for task in repo_tasks {
                 let is_active = active_id.as_deref() == Some(task.id.as_str());
                 let row_box = gtk::Box::builder()
@@ -222,6 +295,20 @@ impl Sidebar {
                 self.list_box.append(&row_box);
             }
         }
+
+        if !shown_any {
+            self.list_box.append(
+                &gtk::Label::builder()
+                    .label("No matching repositories or tasks.")
+                    .wrap(true)
+                    .justify(gtk::Justification::Center)
+                    .css_classes(["dim-label", "caption"])
+                    .margin_top(24)
+                    .margin_start(12)
+                    .margin_end(12)
+                    .build(),
+            );
+        }
     }
 }
 
@@ -237,6 +324,34 @@ pub fn prompt_open_repo(win: &adw::ApplicationWindow, cmd_tx: UiCommandSender) {
             }
         }
     });
+}
+
+fn prompt_remove_repo(
+    win: &adw::ApplicationWindow,
+    repo_id: String,
+    repo_name: &str,
+    cmd_tx: UiCommandSender,
+) {
+    let dialog = adw::AlertDialog::builder()
+        .heading("Remove from Sidebar?")
+        .body(format!(
+            "Untrack '{repo_name}' and its saved threads from Fedora Harness? Files and Git worktrees on disk will NOT be deleted."
+        ))
+        .default_response("cancel")
+        .close_response("cancel")
+        .build();
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("remove", "Remove");
+    dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+
+    dialog.connect_response(None, move |_, resp| {
+        if resp == "remove" {
+            let _ = cmd_tx.try_send(UiCommand::RemoveRepo {
+                repo_id: repo_id.clone(),
+            });
+        }
+    });
+    dialog.present(Some(win));
 }
 
 pub fn prompt_new_task(

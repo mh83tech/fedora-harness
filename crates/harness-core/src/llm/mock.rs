@@ -96,6 +96,11 @@ impl LlmProvider for MockProvider {
             },
         }));
 
+        let _ = tx.send(LlmStreamEvent::Usage(crate::events::TokenUsage {
+            prompt_tokens: 180,
+            completion_tokens: 64,
+            total_tokens: 244,
+        }));
         let _ = tx.send(LlmStreamEvent::Done);
         Ok(())
     }

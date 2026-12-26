@@ -209,6 +209,12 @@ impl Storage {
         Ok(repos)
     }
 
+    pub fn delete_repo(&self, repo_id: &str) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM repos WHERE id = ?1", params![repo_id])?;
+        Ok(())
+    }
+
     pub fn insert_task(&self, task: &TaskSummary) -> Result<(), StorageError> {
         self.conn.execute(
             "INSERT INTO tasks (id, repo_id, title, branch_name, worktree_path, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",

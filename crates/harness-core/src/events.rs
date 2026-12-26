@@ -85,6 +85,27 @@ pub struct ChatMessage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+impl TokenUsage {
+    pub fn add(&mut self, other: &TokenUsage) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.completion_tokens = self.completion_tokens.saturating_add(other.completion_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BranchStatus {
+    pub ahead_commits: usize,
+    pub head_short_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ChangedFile {
     pub path: String,
     pub additions: usize,
@@ -98,6 +119,8 @@ pub struct DiffSummary {
     pub files: Vec<ChangedFile>,
     pub total_additions: usize,
     pub total_deletions: usize,
+    #[serde(default)]
+    pub branch_status: BranchStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -161,6 +184,10 @@ pub enum HarnessEvent {
         messages: Vec<ChatMessage>,
         tool_calls: Vec<ToolCallRecord>,
         diff: DiffSummary,
+        #[serde(default)]
+        repo_instructions_file: Option<String>,
+        #[serde(default)]
+        session_usage: TokenUsage,
     },
     ReasoningDelta {
         task_id: String,
@@ -171,6 +198,15 @@ pub enum HarnessEvent {
         task_id: String,
         message_id: String,
         delta: String,
+    },
+    UsageUpdated {
+        task_id: String,
+        usage: TokenUsage,
+    },
+    PatchExported {
+        task_id: String,
+        suggested_filename: String,
+        patch_text: String,
     },
     ToolCallRequested {
         request: ToolCallRequest,
@@ -204,6 +240,9 @@ pub enum UiCommand {
     OpenRepo {
         path: PathBuf,
     },
+    RemoveRepo {
+        repo_id: String,
+    },
     CreateTask {
         repo_id: String,
         title: String,
@@ -218,6 +257,9 @@ pub enum UiCommand {
     CommitWorktree {
         task_id: String,
         message: String,
+    },
+    ExportPatch {
+        task_id: String,
     },
     RevertFile {
         task_id: String,
@@ -240,6 +282,12 @@ pub enum UiCommand {
     },
     UpdateConfig {
         config: AppConfig,
+    },
+    SaveUiLayout {
+        width: i32,
+        height: i32,
+        show_diff_pane: bool,
+        last_task_id: Option<String>,
     },
     SetRepoBackend {
         repo_id: String,
@@ -271,6 +319,19 @@ mod tests {
                 task_id: "t1".into(),
                 message_id: "m1".into(),
                 delta: "Hello from Fedora Harness".into(),
+            },
+            HarnessEvent::UsageUpdated {
+                task_id: "t1".into(),
+                usage: TokenUsage {
+                    prompt_tokens: 120,
+                    completion_tokens: 45,
+                    total_tokens: 165,
+                },
+            },
+            HarnessEvent::PatchExported {
+                task_id: "t1".into(),
+                suggested_filename: "fix-bug.patch".into(),
+                patch_text: "diff --git a/x b/x\n".into(),
             },
             HarnessEvent::ToolCallRequested {
                 request: ToolCallRequest {
@@ -304,6 +365,10 @@ mod tests {
                     }],
                     total_additions: 1,
                     total_deletions: 0,
+                    branch_status: BranchStatus {
+                        ahead_commits: 2,
+                        head_short_sha: Some("abc1234".into()),
+                    },
                 },
             },
             HarnessEvent::WorktreeCommitted {

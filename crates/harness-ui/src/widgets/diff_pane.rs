@@ -16,6 +16,7 @@ pub struct DiffPane {
     subtitle: gtk::Label,
     files_box: gtk::FlowBox,
     commit_btn: gtk::MenuButton,
+    export_btn: gtk::Button,
     revert_btn: gtk::Button,
     copy_btn: gtk::Button,
     summary_state: Rc<RefCell<DiffSummary>>,
@@ -28,6 +29,7 @@ impl DiffPane {
         on_refresh: impl Fn() + 'static,
         on_commit: impl Fn(String) + 'static,
         on_revert_file: impl Fn(String) + 'static,
+        on_export_patch: impl Fn() + 'static,
     ) -> Self {
         let root = gtk::Box::builder()
             .orientation(Orientation::Vertical)
@@ -69,6 +71,15 @@ impl DiffPane {
             .css_classes(["flat"])
             .build();
         header.append(&copy_btn);
+
+        let export_btn = gtk::Button::builder()
+            .icon_name("document-send-symbolic")
+            .tooltip_text("Export branch patch (.patch)")
+            .sensitive(false)
+            .css_classes(["flat"])
+            .build();
+        export_btn.connect_clicked(move |_| on_export_patch());
+        header.append(&export_btn);
 
         let revert_btn = gtk::Button::builder()
             .icon_name("edit-undo-symbolic")
@@ -240,6 +251,7 @@ impl DiffPane {
             subtitle,
             files_box,
             commit_btn,
+            export_btn,
             revert_btn,
             copy_btn,
             summary_state,
@@ -267,10 +279,23 @@ impl DiffPane {
 
         let summary = self.summary_state.borrow().clone();
         let active_file = self.selected_file.borrow().clone();
+        let ahead = summary.branch_status.ahead_commits;
+        let has_dirty = !summary.unified_diff.trim().is_empty();
+        let ahead_prefix = if ahead > 0 {
+            format!(
+                "{ahead} commit{} ahead · ",
+                if ahead == 1 { "" } else { "s" }
+            )
+        } else {
+            String::new()
+        };
 
-        if summary.unified_diff.trim().is_empty() {
+        self.export_btn.set_sensitive(has_dirty || ahead > 0);
+
+        if !has_dirty {
             self.buffer.set_text("# Working tree clean — no diff yet.\n");
-            self.subtitle.set_label("Clean worktree");
+            self.subtitle
+                .set_label(&format!("{ahead_prefix}Clean worktree"));
             self.files_box.set_visible(false);
             self.commit_btn.set_sensitive(false);
             self.revert_btn.set_sensitive(false);
@@ -280,7 +305,7 @@ impl DiffPane {
 
         let file_count = summary.files.len();
         self.subtitle.set_label(&format!(
-            "{file_count} file{} · +{} -{}",
+            "{ahead_prefix}{file_count} file{} · +{} -{}",
             if file_count == 1 { "" } else { "s" },
             summary.total_additions,
             summary.total_deletions

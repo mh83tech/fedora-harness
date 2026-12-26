@@ -180,6 +180,28 @@ fn process_sse_chunk(
     pending_calls: &mut BTreeMap<usize, PartialToolCall>,
     tx: &mpsc::UnboundedSender<LlmStreamEvent>,
 ) {
+    if let Some(usage_val) = value.get("usage") {
+        let prompt = usage_val
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let completion = usage_val
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let total = usage_val
+            .get("total_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(prompt.saturating_add(completion));
+        if total > 0 || prompt > 0 || completion > 0 {
+            let _ = tx.send(LlmStreamEvent::Usage(crate::events::TokenUsage {
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+                total_tokens: total,
+            }));
+        }
+    }
+
     let Some(choices) = value.get("choices").and_then(Value::as_array) else {
         return;
     };
@@ -382,13 +404,36 @@ mod tests {
                 LlmStreamEvent::ReasoningDelta(r) => reasoning.push_str(&r),
                 LlmStreamEvent::TextDelta(t) => text.push_str(&t),
                 LlmStreamEvent::ToolCall(tc) => tool_calls.push(tc),
-                LlmStreamEvent::Done => {}
+                LlmStreamEvent::Usage(_) | LlmStreamEvent::Done => {}
             }
         }
         assert_eq!(reasoning, "Plan step 1.");
         assert_eq!(text, "Hello Fedora!");
         assert_eq!(tool_calls.len(), 1);
         assert_eq!(tool_calls[0].function.name, "read_file");
+    }
+
+    #[test]
+    fn parses_sse_token_usage() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut pending = BTreeMap::new();
+        let chunk = json!({
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 111,
+                "completion_tokens": 22,
+                "total_tokens": 133
+            }
+        });
+        process_sse_chunk(&chunk, &mut pending, &tx);
+        match rx.try_recv() {
+            Ok(LlmStreamEvent::Usage(u)) => {
+                assert_eq!(u.prompt_tokens, 111);
+                assert_eq!(u.completion_tokens, 22);
+                assert_eq!(u.total_tokens, 133);
+            }
+            other => panic!("expected Usage, got {other:?}"),
+        }
     }
 
     #[tokio::test]

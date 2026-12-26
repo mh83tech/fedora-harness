@@ -177,44 +177,6 @@ pub fn present_preferences_dialog(
         });
     }
 
-    {
-        let pr = preset_row.clone();
-        let bu = base_url_row.clone();
-        let mr = model_row.clone();
-        let kr = api_key_row.clone();
-        let cr = conn_row.clone();
-        let tx = cmd_tx.clone();
-        let base_cfg = current_config.clone();
-        test_btn.connect_clicked(move |_| {
-            let preset = ProviderPreset::from_index(pr.selected());
-            let test_cfg = AppConfig {
-                provider_preset: preset,
-                base_url: bu.text().to_string(),
-                model: mr.text().to_string(),
-                default_approval_mode: base_cfg.default_approval_mode,
-                default_podman_image: base_cfg.default_podman_image.clone(),
-                max_tool_rounds: base_cfg.max_tool_rounds,
-            };
-            let typed_key = kr.text().to_string();
-            let tx_c = tx.clone();
-            let cr_c = cr.clone();
-            cr_c.set_subtitle("Testing connection…");
-            gtk::glib::MainContext::default().spawn_local(async move {
-                let api_key = if !typed_key.trim().is_empty() {
-                    Some(typed_key.trim().to_string())
-                } else if preset.defaults().requires_api_key {
-                    secrets::lookup_api_key(preset.id()).await.ok().flatten()
-                } else {
-                    None
-                };
-                let _ = tx_c.try_send(UiCommand::TestConnection {
-                    config: test_cfg,
-                    api_key,
-                });
-            });
-        });
-    }
-
     // --- Execution & Sandboxing Group ---
     let sandbox_group = adw::PreferencesGroup::builder()
         .title("Execution & Sandboxing")
@@ -255,6 +217,89 @@ pub fn present_preferences_dialog(
     sandbox_group.add(&podman_image_row);
     page.add(&sandbox_group);
 
+    // --- Agent Limits Group ---
+    let limits_group = adw::PreferencesGroup::builder()
+        .title("Agent Limits")
+        .description("Safety caps for multi-step tool execution and shell commands.")
+        .build();
+
+    let rounds_adj = gtk::Adjustment::new(
+        current_config.max_tool_rounds.clamp(1, 16) as f64,
+        1.0,
+        16.0,
+        1.0,
+        1.0,
+        0.0,
+    );
+    let rounds_row = adw::SpinRow::builder()
+        .title("Max Tool Rounds per Turn")
+        .subtitle("Maximum consecutive LLM/tool iterations per user prompt")
+        .adjustment(&rounds_adj)
+        .build();
+
+    let timeout_adj = gtk::Adjustment::new(
+        current_config.command_timeout_secs.clamp(10, 600) as f64,
+        10.0,
+        600.0,
+        10.0,
+        30.0,
+        0.0,
+    );
+    let timeout_row = adw::SpinRow::builder()
+        .title("Command Timeout (seconds)")
+        .subtitle("Cancels hung shell commands executed via run_command")
+        .adjustment(&timeout_adj)
+        .build();
+
+    limits_group.add(&rounds_row);
+    limits_group.add(&timeout_row);
+    page.add(&limits_group);
+
+    {
+        let pr = preset_row.clone();
+        let bu = base_url_row.clone();
+        let mr = model_row.clone();
+        let kr = api_key_row.clone();
+        let cr = conn_row.clone();
+        let rr = rounds_row.clone();
+        let tr = timeout_row.clone();
+        let tx = cmd_tx.clone();
+        let base_cfg = current_config.clone();
+        test_btn.connect_clicked(move |_| {
+            let preset = ProviderPreset::from_index(pr.selected());
+            let test_cfg = AppConfig {
+                provider_preset: preset,
+                base_url: bu.text().to_string(),
+                model: mr.text().to_string(),
+                default_approval_mode: base_cfg.default_approval_mode,
+                default_podman_image: base_cfg.default_podman_image.clone(),
+                max_tool_rounds: rr.value().round() as usize,
+                command_timeout_secs: tr.value().round() as u64,
+                window_width: base_cfg.window_width,
+                window_height: base_cfg.window_height,
+                show_diff_pane: base_cfg.show_diff_pane,
+                last_task_id: base_cfg.last_task_id.clone(),
+            };
+            let typed_key = kr.text().to_string();
+            let tx_c = tx.clone();
+            let cr_c = cr.clone();
+            cr_c.set_subtitle("Testing connection…");
+            gtk::glib::MainContext::default().spawn_local(async move {
+                let api_key = if !typed_key.trim().is_empty() {
+                    Some(typed_key.trim().to_string())
+                } else if preset.defaults().requires_api_key {
+                    secrets::lookup_api_key(preset.id()).await.ok().flatten()
+                } else {
+                    None
+                };
+                let _ = tx_c.try_send(UiCommand::TestConnection {
+                    config: test_cfg,
+                    api_key,
+                });
+            });
+        });
+    }
+
     // Apply settings when the dialog closes.
     {
         let tx = cmd_tx;
@@ -263,6 +308,8 @@ pub fn present_preferences_dialog(
         let mr = model_row;
         let img = podman_image_row;
         let sw = podman_switch;
+        let rr = rounds_row;
+        let tr = timeout_row;
         let base_cfg = current_config;
         let repo_id = active_repo.map(|r| r.id);
         let target = conn_status_target;
@@ -275,7 +322,12 @@ pub fn present_preferences_dialog(
                 model: mr.text().to_string(),
                 default_approval_mode: base_cfg.default_approval_mode,
                 default_podman_image: img.text().to_string(),
-                max_tool_rounds: base_cfg.max_tool_rounds,
+                max_tool_rounds: rr.value().round() as usize,
+                command_timeout_secs: tr.value().round() as u64,
+                window_width: base_cfg.window_width,
+                window_height: base_cfg.window_height,
+                show_diff_pane: base_cfg.show_diff_pane,
+                last_task_id: base_cfg.last_task_id.clone(),
             };
             let _ = tx.try_send(UiCommand::UpdateConfig { config: new_cfg });
 

@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use thiserror::Error;
@@ -10,6 +11,8 @@ use crate::config::ExecutionBackend;
 pub enum RunnerError {
     #[error("command execution failed: {0}")]
     Io(#[from] std::io::Error),
+    #[error("command timed out after {0}s")]
+    TimedOut(u64),
     #[error("podman runner failed to launch (is podman installed and rootless subuid configured?): {0}")]
     PodmanUnavailable(String),
 }
@@ -44,20 +47,33 @@ impl CommandOutput {
 
 #[async_trait]
 pub trait CommandRunner: Send + Sync {
-    async fn run(&self, worktree: &Path, command: &str) -> Result<CommandOutput, RunnerError>;
+    async fn run(
+        &self,
+        worktree: &Path,
+        command: &str,
+        timeout_secs: u64,
+    ) -> Result<CommandOutput, RunnerError>;
 }
 
 pub struct HostRunner;
 
 #[async_trait]
 impl CommandRunner for HostRunner {
-    async fn run(&self, worktree: &Path, command: &str) -> Result<CommandOutput, RunnerError> {
-        let output = Command::new("sh")
-            .arg("-lc")
+    async fn run(
+        &self,
+        worktree: &Path,
+        command: &str,
+        timeout_secs: u64,
+    ) -> Result<CommandOutput, RunnerError> {
+        let effective = timeout_secs.clamp(1, 3600);
+        let mut cmd = Command::new("sh");
+        cmd.arg("-lc")
             .arg(command)
             .current_dir(worktree)
-            .output()
-            .await?;
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(effective), cmd.output())
+            .await
+            .map_err(|_| RunnerError::TimedOut(effective))??;
         Ok(CommandOutput {
             exit_code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
@@ -90,12 +106,19 @@ pub fn build_podman_args(worktree: &Path, image: &str, command: &str) -> Vec<Str
 
 #[async_trait]
 impl CommandRunner for PodmanRunner {
-    async fn run(&self, worktree: &Path, command: &str) -> Result<CommandOutput, RunnerError> {
+    async fn run(
+        &self,
+        worktree: &Path,
+        command: &str,
+        timeout_secs: u64,
+    ) -> Result<CommandOutput, RunnerError> {
+        let effective = timeout_secs.clamp(1, 3600);
         let args = build_podman_args(worktree, &self.image, command);
-        let output = Command::new("podman")
-            .args(&args)
-            .output()
+        let mut cmd = Command::new("podman");
+        cmd.args(&args).kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(effective), cmd.output())
             .await
+            .map_err(|_| RunnerError::TimedOut(effective))?
             .map_err(|e| RunnerError::PodmanUnavailable(e.to_string()))?;
         Ok(CommandOutput {
             exit_code: output.status.code().unwrap_or(-1),
@@ -126,7 +149,9 @@ mod tests {
             "cargo test",
         );
         assert!(args.contains(&"--rm".to_string()));
-        assert!(args.contains(&"/home/dev/.local/share/fedora-harness/worktrees/demo:/workspace:Z".to_string()));
+        assert!(args.contains(
+            &"/home/dev/.local/share/fedora-harness/worktrees/demo:/workspace:Z".to_string()
+        ));
         assert!(args.contains(&"/workspace".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("cargo test"));
     }
@@ -135,8 +160,16 @@ mod tests {
     async fn host_runner_executes_in_worktree() {
         let tmp = tempfile::tempdir().unwrap();
         let runner = HostRunner;
-        let out = runner.run(tmp.path(), "printf 'fedora-ok'").await.unwrap();
+        let out = runner.run(tmp.path(), "printf 'fedora-ok'", 15).await.unwrap();
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout, "fedora-ok");
+    }
+
+    #[tokio::test]
+    async fn host_runner_enforces_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = HostRunner;
+        let err = runner.run(tmp.path(), "sleep 5", 1).await.unwrap_err();
+        assert!(matches!(err, RunnerError::TimedOut(1)));
     }
 }

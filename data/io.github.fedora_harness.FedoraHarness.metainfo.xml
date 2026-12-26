@@ -36,6 +36,11 @@
     <category>IDE</category>
   </categories>
   <releases>
+    <release version="0.4.0" date="2026-12-26">
+      <description>
+        <p>Phase 4: AGENTS.md/CLAUDE.md context injection, live token usage telemetry, branch ahead-commit status and .patch export, command timeouts, sidebar search and repo untrack, persistent window layout, Agent Limits preferences, local installer script, and Fedora 41+42 CI matrix.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-26">
       <description>
         <p>Phase 3: list_dir tool, per-file diff filtering and revert, copyable GTK4 code-block cards, About dialog, SRPM script, and Fedora 41 CI.</p>
